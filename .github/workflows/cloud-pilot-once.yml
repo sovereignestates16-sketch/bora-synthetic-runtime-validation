@@ -1,0 +1,30 @@
+name: One-time synthetic Cloudflare worker rehearsal
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: synthetic-cloud-pilot-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  synthetic-python-worker:
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check out the approved source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run one fixed synthetic task against the pilot
+        run: python3 scripts/pilot_worker.py
+        env:
+          PILOT_BASE_URL: ${{ vars.PILOT_BASE_URL }}
+          PILOT_PUBLISHER_TOKEN: ${{ secrets.PILOT_PUBLISHER_TOKEN }}
+          PILOT_WORKER_TOKEN: ${{ secrets.PILOT_WORKER_TOKEN }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
