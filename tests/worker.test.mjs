@@ -9,13 +9,16 @@ const validTask = {
   payload: { operation: "sum", values: [2, 3] },
 };
 
-function environment() {
+function environment({ queueReceiptStatus = 200 } = {}) {
   const calls = [];
   const stub = {
-    async fetch(url, request) {
-      calls.push({ url: new URL(url), request });
-      return new Response(JSON.stringify({ forwarded: new URL(url).pathname }), {
-        status: new URL(url).pathname === "/seed" ? 202 : 200,
+    async fetch(request) {
+      assert.ok(request instanceof Request);
+      const url = new URL(request.url);
+      calls.push({ url, request });
+      return new Response(JSON.stringify({ forwarded: url.pathname }), {
+        status: url.pathname === "/seed" ? 202 :
+          url.pathname === "/queue-received" ? queueReceiptStatus : 200,
         headers: { "content-type": "application/json" },
       });
     },
@@ -121,6 +124,18 @@ test("worker completion forwards only authenticated, bounded task results", asyn
   assert.equal(state.calls[0].url.pathname, "/complete");
 });
 
+test("worker status forwards a Request with the validated task ID", async () => {
+  const state = environment();
+  const response = await worker.fetch(request(`/worker/status?task_id=${validTask.task_id}`, {
+    method: "GET", token: workerToken,
+  }), state.env);
+  assert.equal(response.status, 200);
+  assert.equal(state.calls.length, 1);
+  assert.equal(state.calls[0].url.pathname, "/status");
+  assert.equal(state.calls[0].url.searchParams.get("task_id"), validTask.task_id);
+  assert.equal(state.calls[0].request.method, "GET");
+});
+
 test("unknown routes fail closed", async () => {
   const state = environment();
   const response = await worker.fetch(new Request("https://pilot.workers.dev/anything"), state.env);
@@ -138,8 +153,20 @@ test("Queue handler acknowledges only after durable receipt", async () => {
   ] }, state.env);
   assert.equal(state.calls.length, 1);
   assert.equal(state.calls[0].url.pathname, "/queue-received");
+  assert.equal(state.calls[0].request.method, "POST");
+  assert.deepEqual(await state.calls[0].request.clone().json(), { task_id: validTask.task_id });
   assert.equal(acknowledged, 1);
   assert.equal(retried, 1);
+
+  const unavailable = environment({ queueReceiptStatus: 503 });
+  let unacknowledged = 0;
+  let retriedWithoutReceipt = 0;
+  await worker.queue({ messages: [
+    { body: { task_id: validTask.task_id }, ack() { unacknowledged += 1; }, retry() { retriedWithoutReceipt += 1; } },
+  ] }, unavailable.env);
+  assert.equal(unavailable.calls.length, 1);
+  assert.equal(unacknowledged, 0);
+  assert.equal(retriedWithoutReceipt, 1);
 });
 
 class SeedSQLFake {

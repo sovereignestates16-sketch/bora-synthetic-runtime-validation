@@ -95,8 +95,8 @@ function coordinatorStub(env) {
   return env.COORDINATOR.get(env.COORDINATOR.idFromName(env.PILOT_TENANT));
 }
 
-async function forwardToCoordinator(request, env, path) {
-  return coordinatorStub(env).fetch(`https://coordinator.internal${path}`, request);
+async function forwardToCoordinator(request, env) {
+  return coordinatorStub(env).fetch(request);
 }
 
 export default {
@@ -112,7 +112,7 @@ export default {
       if (!taskId(body.task_id) || !isSyntheticPayload(body.payload)) return json({ error: "invalid_synthetic_task" }, 400);
       return forwardToCoordinator(new Request("https://coordinator.internal/seed", {
         method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
-      }), env, "/seed");
+      }), env);
     }
 
     if (url.pathname.startsWith("/worker/")) {
@@ -126,7 +126,7 @@ export default {
         if (!taskId(body.task_id)) return json({ error: "invalid_task_id" }, 400);
         return forwardToCoordinator(new Request("https://coordinator.internal/claim", {
           method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
-        }), env, "/claim");
+        }), env);
       }
 
       if (request.method === "POST" && url.pathname === "/worker/complete") {
@@ -142,13 +142,13 @@ export default {
         }
         return forwardToCoordinator(new Request("https://coordinator.internal/complete", {
           method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
-        }), env, "/complete");
+        }), env);
       }
 
       if (request.method === "GET" && url.pathname === "/worker/status") {
         const id = url.searchParams.get("task_id");
         if (!taskId(id)) return json({ error: "invalid_task_id" }, 400);
-        return forwardToCoordinator(new Request(`https://coordinator.internal/status?task_id=${encodeURIComponent(id)}`), env, "/status");
+        return forwardToCoordinator(new Request(`https://coordinator.internal/status?task_id=${encodeURIComponent(id)}`), env);
       }
       return json({ error: "not_found" }, 404);
     }
