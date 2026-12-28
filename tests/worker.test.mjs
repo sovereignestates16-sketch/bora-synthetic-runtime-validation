@@ -1,0 +1,217 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import worker, { Coordinator } from "../src/worker.mjs";
+
+const publisherToken = "publisher-secret-for-test-only";
+const workerToken = "worker-secret-for-test-only";
+const validTask = {
+  task_id: "synthetic-task-001",
+  payload: { operation: "sum", values: [2, 3] },
+};
+
+function environment() {
+  const calls = [];
+  const stub = {
+    async fetch(url, request) {
+      calls.push({ url: new URL(url), request });
+      return new Response(JSON.stringify({ forwarded: new URL(url).pathname }), {
+        status: new URL(url).pathname === "/seed" ? 202 : 200,
+        headers: { "content-type": "application/json" },
+      });
+    },
+  };
+  return {
+    calls,
+    env: {
+      PILOT_TENANT: "synthetic",
+      PILOT_PUBLISHER_TOKEN: publisherToken,
+      PILOT_WORKER_TOKEN: workerToken,
+      COORDINATOR: { idFromName: name => name, get: () => stub },
+    },
+  };
+}
+
+function request(path, { method = "POST", token, body } = {}) {
+  const headers = {};
+  if (token) headers.authorization = `Bearer ${token}`;
+  if (body !== undefined) headers["content-type"] = "application/json";
+  return new Request(`https://pilot.workers.dev${path}`, {
+    method,
+    headers,
+    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+  });
+}
+
+test("seed rejects an unauthenticated caller before Durable Object access", async () => {
+  const state = environment();
+  const response = await worker.fetch(request("/pilot/tasks", { body: validTask }), state.env);
+  assert.equal(response.status, 401);
+  assert.equal(state.calls.length, 0);
+});
+
+test("seed accepts only the allowlisted synthetic sum task", async () => {
+  const state = environment();
+  const response = await worker.fetch(request("/pilot/tasks", {
+    token: publisherToken, body: validTask,
+  }), state.env);
+  assert.equal(response.status, 202);
+  assert.equal(state.calls.length, 1);
+  assert.equal(state.calls[0].url.pathname, "/seed");
+  assert.deepEqual(await state.calls[0].request.json(), validTask);
+});
+
+test("seed rejects non-allowlisted operations and extra payload fields", async () => {
+  const state = environment();
+  const response = await worker.fetch(request("/pilot/tasks", {
+    token: publisherToken,
+    body: { task_id: "synthetic-task-002", payload: { operation: "shell", values: [2], cmd: "unsafe" } },
+  }), state.env);
+  assert.equal(response.status, 400);
+  assert.equal(state.calls.length, 0);
+});
+
+test("streamed oversized request is rejected before the full body is buffered", async () => {
+  const state = environment();
+  const body = new ReadableStream({
+    start(controller) {
+      controller.enqueue(new Uint8Array(4097));
+      controller.close();
+    },
+  });
+  const response = await worker.fetch(new Request("https://pilot.workers.dev/pilot/tasks", {
+    method: "POST",
+    headers: { authorization: `Bearer ${publisherToken}`, "content-type": "application/json" },
+    body,
+    duplex: "half",
+  }), state.env);
+  assert.equal(response.status, 413);
+  assert.equal(state.calls.length, 0);
+});
+
+test("worker claim requires its separate token and validates task ID", async () => {
+  const state = environment();
+  const unauthorized = await worker.fetch(request("/worker/claim", {
+    token: publisherToken, body: { task_id: validTask.task_id },
+  }), state.env);
+  assert.equal(unauthorized.status, 401);
+  const invalid = await worker.fetch(request("/worker/claim", {
+    token: workerToken, body: { task_id: "../production" },
+  }), state.env);
+  assert.equal(invalid.status, 400);
+  assert.equal(state.calls.length, 0);
+});
+
+test("worker claim rejects non-synthetic task IDs", async () => {
+  const state = environment();
+  const response = await worker.fetch(request("/worker/claim", {
+    token: workerToken, body: { task_id: "deal-123" },
+  }), state.env);
+  assert.equal(response.status, 400);
+  assert.equal(state.calls.length, 0);
+});
+
+test("worker completion forwards only authenticated, bounded task results", async () => {
+  const state = environment();
+  const response = await worker.fetch(request("/worker/complete", {
+    token: workerToken,
+    body: { task_id: validTask.task_id, claim_id: "synthetic-claim-00000001",
+      result: { value: 5, worker: "synthetic-python-1" } },
+  }), state.env);
+  assert.equal(response.status, 200);
+  assert.equal(state.calls[0].url.pathname, "/complete");
+});
+
+test("unknown routes fail closed", async () => {
+  const state = environment();
+  const response = await worker.fetch(new Request("https://pilot.workers.dev/anything"), state.env);
+  assert.equal(response.status, 404);
+  assert.equal(state.calls.length, 0);
+});
+
+test("Queue handler acknowledges only after durable receipt", async () => {
+  const state = environment();
+  let acknowledged = 0;
+  let retried = 0;
+  await worker.queue({ messages: [
+    { body: { task_id: validTask.task_id }, ack() { acknowledged += 1; }, retry() { retried += 1; } },
+    { body: { task_id: "deal-123" }, ack() { acknowledged += 1; }, retry() { retried += 1; } },
+  ] }, state.env);
+  assert.equal(state.calls.length, 1);
+  assert.equal(state.calls[0].url.pathname, "/queue-received");
+  assert.equal(acknowledged, 1);
+  assert.equal(retried, 1);
+});
+
+class SeedSQLFake {
+  constructor() {
+    this.tasks = new Map();
+    this.outbox = new Map();
+  }
+
+  exec(statement, ...args) {
+    const sql = statement.replace(/\s+/g, " ").trim().toUpperCase();
+    if (sql.startsWith("CREATE TABLE IF NOT EXISTS")) return { toArray: () => [] };
+    if (sql.startsWith("SELECT PAYLOAD_SHA256, STATUS FROM TASKS WHERE TASK_ID = ?")) {
+      const row = this.tasks.get(args[0]);
+      return { toArray: () => row ? [{ payload_sha256: row.payload_sha256, status: row.status }] : [] };
+    }
+    if (sql.startsWith("SELECT SENT_AT_MS FROM OUTBOX WHERE TASK_ID = ?")) {
+      const row = this.outbox.get(args[0]);
+      return { toArray: () => row ? [{ sent_at_ms: row.sent_at_ms }] : [] };
+    }
+    if (sql.startsWith("INSERT INTO TASKS")) {
+      this.tasks.set(args[0], { payload_sha256: args[2], status: "queued" });
+      return { toArray: () => [] };
+    }
+    if (sql.startsWith("INSERT INTO OUTBOX")) {
+      this.outbox.set(args[0], { sent_at_ms: null });
+      return { toArray: () => [] };
+    }
+    throw new Error(`unsupported fake SQL statement: ${statement}`);
+  }
+}
+
+function coordinatorContext({ failFirstAlarm = false } = {}) {
+  const sql = new SeedSQLFake();
+  const state = {
+    storage: {
+      sql,
+      alarmCalls: 0,
+      async setAlarm() {
+        this.alarmCalls += 1;
+        if (failFirstAlarm && this.alarmCalls === 1) throw new Error("synthetic alarm failure");
+      },
+      transactionSync(operation) {
+        const beforeTasks = new Map(sql.tasks);
+        const beforeOutbox = new Map(sql.outbox);
+        try { return operation(); } catch (error) {
+          sql.tasks = beforeTasks;
+          sql.outbox = beforeOutbox;
+          throw error;
+        }
+      },
+    },
+    blockConcurrencyWhile(operation) { return operation(); },
+  };
+  return state;
+}
+
+test("duplicate seed re-arms an outbox left unscheduled by alarm failure", async () => {
+  const state = coordinatorContext({ failFirstAlarm: true });
+  const coordinator = new Coordinator(state, {});
+  const request = () => new Request("https://coordinator.internal/seed", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(validTask),
+  });
+
+  const first = await coordinator.fetch(request());
+  assert.equal(first.status, 503);
+  assert.equal(state.storage.sql.tasks.get(validTask.task_id).status, "queued");
+  assert.equal(state.storage.sql.outbox.get(validTask.task_id).sent_at_ms, null);
+
+  const retry = await coordinator.fetch(request());
+  assert.equal(retry.status, 200);
+  assert.equal(state.storage.alarmCalls, 2);
+  assert.equal(state.storage.sql.outbox.get(validTask.task_id).sent_at_ms, null);
+});

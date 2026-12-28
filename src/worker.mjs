@@ -1,0 +1,386 @@
+const MAX_BODY_BYTES = 4096;
+const CLAIM_TTL_MS = 60 * 1000;
+const MAX_ATTEMPTS = 3;
+const TASK_ID = /^synthetic-[A-Za-z0-9:_-]{1,150}$/;
+
+function json(value, status = 200) {
+  return new Response(JSON.stringify(value), {
+    status,
+    headers: {
+      "content-type": "application/json; charset=utf-8",
+      "cache-control": "no-store",
+      "x-content-type-options": "nosniff",
+    },
+  });
+}
+
+function constantTimeEqual(a, b) {
+  if (typeof a !== "string" || typeof b !== "string" || a.length !== b.length) return false;
+  let difference = 0;
+  for (let i = 0; i < a.length; i += 1) difference |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return difference === 0;
+}
+
+function bearerMatches(request, expected) {
+  const value = request.headers.get("authorization") || "";
+  const prefix = "Bearer ";
+  if (!value.startsWith(prefix) || !expected) return false;
+  return constantTimeEqual(value.slice(prefix.length), expected);
+}
+
+async function readJson(request) {
+  const length = Number(request.headers.get("content-length") || "0");
+  if (Number.isFinite(length) && length > MAX_BODY_BYTES) throw new Error("body_too_large");
+  const reader = request.body?.getReader();
+  if (!reader) throw new Error("invalid_json");
+  const chunks = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > MAX_BODY_BYTES) {
+        await reader.cancel().catch(() => {});
+        throw new Error("body_too_large");
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const bytes = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  let raw;
+  try { raw = new TextDecoder("utf-8", { fatal: true }).decode(bytes); } catch {
+    throw new Error("invalid_json");
+  }
+  try {
+    const value = JSON.parse(raw);
+    if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error();
+    return value;
+  } catch {
+    throw new Error("invalid_json");
+  }
+}
+
+function canonicalJson(value) {
+  if (value === null || typeof value !== "object") return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
+  return `{${Object.keys(value).sort().map(key => `${JSON.stringify(key)}:${canonicalJson(value[key])}`).join(",")}}`;
+}
+
+async function sha256(value) {
+  const bytes = new TextEncoder().encode(canonicalJson(value));
+  const digest = await crypto.subtle.digest("SHA-256", bytes);
+  return [...new Uint8Array(digest)].map(byte => byte.toString(16).padStart(2, "0")).join("");
+}
+
+function isSyntheticPayload(value) {
+  return Boolean(value && typeof value === "object" && !Array.isArray(value) &&
+    Object.keys(value).length === 2 && value.operation === "sum" &&
+    Array.isArray(value.values) && value.values.length > 0 && value.values.length <= 10 &&
+    value.values.every(item => Number.isSafeInteger(item) && Math.abs(item) <= 1000));
+}
+
+function taskId(value) {
+  return typeof value === "string" && TASK_ID.test(value);
+}
+
+function coordinatorStub(env) {
+  return env.COORDINATOR.get(env.COORDINATOR.idFromName(env.PILOT_TENANT));
+}
+
+async function forwardToCoordinator(request, env, path) {
+  return coordinatorStub(env).fetch(`https://coordinator.internal${path}`, request);
+}
+
+export default {
+  async fetch(request, env) {
+    const url = new URL(request.url);
+    if (request.method === "POST" && url.pathname === "/pilot/tasks") {
+      if (!bearerMatches(request, env.PILOT_PUBLISHER_TOKEN)) return json({ error: "unauthorized" }, 401);
+      let body;
+      try { body = await readJson(request); } catch (error) {
+        return json({ error: error.message === "body_too_large" ? "body_too_large" : "invalid_json" },
+          error.message === "body_too_large" ? 413 : 400);
+      }
+      if (!taskId(body.task_id) || !isSyntheticPayload(body.payload)) return json({ error: "invalid_synthetic_task" }, 400);
+      return forwardToCoordinator(new Request("https://coordinator.internal/seed", {
+        method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+      }), env, "/seed");
+    }
+
+    if (url.pathname.startsWith("/worker/")) {
+      if (!bearerMatches(request, env.PILOT_WORKER_TOKEN)) return json({ error: "unauthorized" }, 401);
+      if (request.method === "POST" && url.pathname === "/worker/claim") {
+        let body;
+        try { body = await readJson(request); } catch (error) {
+          return json({ error: error.message === "body_too_large" ? "body_too_large" : "invalid_json" },
+            error.message === "body_too_large" ? 413 : 400);
+        }
+        if (!taskId(body.task_id)) return json({ error: "invalid_task_id" }, 400);
+        return forwardToCoordinator(new Request("https://coordinator.internal/claim", {
+          method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+        }), env, "/claim");
+      }
+
+      if (request.method === "POST" && url.pathname === "/worker/complete") {
+        let body;
+        try { body = await readJson(request); } catch (error) {
+          return json({ error: error.message === "body_too_large" ? "body_too_large" : "invalid_json" },
+            error.message === "body_too_large" ? 413 : 400);
+        }
+        if (!taskId(body.task_id) || typeof body.claim_id !== "string" ||
+            body.claim_id.length < 16 || body.claim_id.length > 128 ||
+            !body.result || typeof body.result !== "object" || Array.isArray(body.result)) {
+          return json({ error: "invalid_completion" }, 400);
+        }
+        return forwardToCoordinator(new Request("https://coordinator.internal/complete", {
+          method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+        }), env, "/complete");
+      }
+
+      if (request.method === "GET" && url.pathname === "/worker/status") {
+        const id = url.searchParams.get("task_id");
+        if (!taskId(id)) return json({ error: "invalid_task_id" }, 400);
+        return forwardToCoordinator(new Request(`https://coordinator.internal/status?task_id=${encodeURIComponent(id)}`), env, "/status");
+      }
+      return json({ error: "not_found" }, 404);
+    }
+
+    return json({ error: "not_found" }, 404);
+  },
+
+  async queue(batch, env) {
+    for (const message of batch.messages) {
+      const id = message.body?.task_id;
+      if (!taskId(id)) {
+        message.retry({ delaySeconds: 1 });
+        continue;
+      }
+      const response = await coordinatorStub(env).fetch(new Request("https://coordinator.internal/queue-received", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ task_id: id }),
+      }));
+      if (response.ok) message.ack();
+      else message.retry({ delaySeconds: 1 });
+    }
+  },
+};
+
+export class Coordinator {
+  constructor(ctx, env) {
+    this.ctx = ctx;
+    this.env = env;
+    this.sql = ctx.storage.sql;
+    this.ready = ctx.blockConcurrencyWhile(async () => {
+      this.sql.exec(`CREATE TABLE IF NOT EXISTS tasks (
+        task_id TEXT PRIMARY KEY,
+        payload_json TEXT NOT NULL,
+        payload_sha256 TEXT NOT NULL,
+        status TEXT NOT NULL CHECK(status IN ('queued','running','completed','dead')),
+        attempts INTEGER NOT NULL,
+        fence INTEGER NOT NULL,
+        claim_id TEXT,
+        lease_until_ms INTEGER,
+        result_json TEXT,
+        result_sha256 TEXT,
+        created_at_ms INTEGER NOT NULL,
+        updated_at_ms INTEGER NOT NULL
+      )`);
+      this.sql.exec(`CREATE TABLE IF NOT EXISTS outbox (
+        task_id TEXT PRIMARY KEY,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        sent_at_ms INTEGER
+      )`);
+      this.sql.exec(`CREATE TABLE IF NOT EXISTS queue_receipts (
+        task_id TEXT PRIMARY KEY,
+        received_at_ms INTEGER NOT NULL
+      )`);
+    });
+  }
+
+  async fetch(request) {
+    await this.ready;
+    const url = new URL(request.url);
+    if (request.method === "POST" && url.pathname === "/seed") return this.seed(request);
+    if (request.method === "POST" && url.pathname === "/claim") return this.claim(request);
+    if (request.method === "POST" && url.pathname === "/complete") return this.complete(request);
+    if (request.method === "POST" && url.pathname === "/queue-received") return this.queueReceived(request);
+    if (request.method === "GET" && url.pathname === "/status") return this.status(url);
+    return json({ error: "not_found" }, 404);
+  }
+
+  async seed(request) {
+    let body;
+    try { body = await readJson(request); } catch {
+      return json({ error: "invalid_json" }, 400);
+    }
+    if (!taskId(body.task_id) || !isSyntheticPayload(body.payload)) return json({ error: "invalid_synthetic_task" }, 400);
+    const payloadJson = canonicalJson(body.payload);
+    const payloadHash = await sha256(body.payload);
+    const now = Date.now();
+    try {
+      const outcome = this.ctx.storage.transactionSync(() => {
+        const existing = this.sql.exec("SELECT payload_sha256, status FROM tasks WHERE task_id = ?", body.task_id).toArray()[0];
+        if (existing) {
+          if (existing.payload_sha256 !== payloadHash) return { conflict: true };
+          let outbox = this.sql.exec("SELECT sent_at_ms FROM outbox WHERE task_id = ?", body.task_id).toArray()[0];
+          if (!outbox && existing.status === "queued") {
+            this.sql.exec("INSERT INTO outbox(task_id, attempts, sent_at_ms) VALUES (?, 0, NULL)", body.task_id);
+            outbox = { sent_at_ms: null };
+          }
+          return { duplicate: true, status: existing.status,
+            pending_delivery: existing.status === "queued" && (!outbox || outbox.sent_at_ms === null) };
+        }
+        this.sql.exec(`INSERT INTO tasks
+          (task_id,payload_json,payload_sha256,status,attempts,fence,created_at_ms,updated_at_ms)
+          VALUES (?, ?, ?, 'queued', 0, 0, ?, ?)`, body.task_id, payloadJson, payloadHash, now, now);
+        this.sql.exec("INSERT INTO outbox(task_id, attempts, sent_at_ms) VALUES (?, 0, NULL)", body.task_id);
+        return { created: true, pending_delivery: true };
+      });
+      if (outcome.conflict) return json({ error: "idempotency_conflict" }, 409);
+      if (outcome.pending_delivery) await this.ctx.storage.setAlarm(now + 10);
+      return json({ task_id: body.task_id, ...outcome }, outcome.duplicate ? 200 : 202);
+    } catch {
+      return json({ error: "task_seed_failed" }, 503);
+    }
+  }
+
+  async alarm() {
+    await this.ready;
+    const row = this.sql.exec("SELECT task_id FROM outbox WHERE sent_at_ms IS NULL ORDER BY rowid LIMIT 1").toArray()[0];
+    if (!row) return;
+    try {
+      await this.env.TASK_QUEUE.send({ task_id: row.task_id });
+      const now = Date.now();
+      this.ctx.storage.transactionSync(() => {
+        this.sql.exec("UPDATE outbox SET attempts = attempts + 1, sent_at_ms = ? WHERE task_id = ? AND sent_at_ms IS NULL", now, row.task_id);
+      });
+    } catch {
+      this.ctx.storage.transactionSync(() => {
+        this.sql.exec("UPDATE outbox SET attempts = attempts + 1 WHERE task_id = ?", row.task_id);
+      });
+      await this.ctx.storage.setAlarm(Date.now() + 30_000);
+      return;
+    }
+    const next = this.sql.exec("SELECT task_id FROM outbox WHERE sent_at_ms IS NULL LIMIT 1").toArray()[0];
+    if (next) await this.ctx.storage.setAlarm(Date.now() + 10);
+  }
+
+  async claim(request) {
+    let body;
+    try { body = await readJson(request); } catch {
+      return json({ error: "invalid_json" }, 400);
+    }
+    if (!taskId(body.task_id)) return json({ error: "invalid_task_id" }, 400);
+    const now = Date.now();
+    try {
+      const outcome = this.ctx.storage.transactionSync(() => {
+        const row = this.sql.exec("SELECT * FROM tasks WHERE task_id = ?", body.task_id).toArray()[0];
+        if (!row) return { missing: true };
+        if (row.status === "completed") return { completed: true, result: JSON.parse(row.result_json), result_sha256: row.result_sha256 };
+        if (row.status === "dead") return { dead: true };
+        if (row.status === "running" && row.lease_until_ms > now) return { busy: true, retry_after_ms: row.lease_until_ms - now };
+        if (row.attempts >= MAX_ATTEMPTS) {
+          this.sql.exec("UPDATE tasks SET status='dead',updated_at_ms=? WHERE task_id=?", now, body.task_id);
+          return { dead: true };
+        }
+        const fence = row.fence + 1;
+        const claimId = crypto.randomUUID();
+        const leaseUntil = now + CLAIM_TTL_MS;
+        this.sql.exec(`UPDATE tasks SET status='running', attempts=attempts+1, fence=?, claim_id=?,
+          lease_until_ms=?, updated_at_ms=? WHERE task_id=?`, fence, claimId, leaseUntil, now, body.task_id);
+        return { claimed: true, task_id: body.task_id, claim_id: claimId, fence,
+          lease_until_ms: leaseUntil, payload: JSON.parse(row.payload_json) };
+      });
+      if (outcome.missing) return json({ error: "task_not_found" }, 404);
+      if (outcome.busy) return json({ error: "claim_busy", retry_after_ms: outcome.retry_after_ms }, 409);
+      if (outcome.dead) return json({ error: "retry_limit" }, 410);
+      return json(outcome, outcome.completed ? 200 : 200);
+    } catch {
+      return json({ error: "claim_failed" }, 503);
+    }
+  }
+
+  async complete(request) {
+    let body;
+    try { body = await readJson(request); } catch {
+      return json({ error: "invalid_json" }, 400);
+    }
+    if (!taskId(body.task_id) || typeof body.claim_id !== "string" ||
+        !body.result || typeof body.result !== "object" || Array.isArray(body.result)) {
+      return json({ error: "invalid_completion" }, 400);
+    }
+    const resultHash = await sha256(body.result);
+    const now = Date.now();
+    try {
+      const outcome = this.ctx.storage.transactionSync(() => {
+        const row = this.sql.exec("SELECT * FROM tasks WHERE task_id = ?", body.task_id).toArray()[0];
+        if (!row) return { missing: true };
+        if (row.status === "completed") {
+          if (row.result_sha256 !== resultHash) return { conflict: true };
+          return { duplicate: true, status: row.status, result_sha256: row.result_sha256 };
+        }
+        if (row.status !== "running" || row.claim_id !== body.claim_id || row.lease_until_ms <= now) return { stale: true };
+        const payload = JSON.parse(row.payload_json);
+        const expected = payload.values.reduce((sum, item) => sum + item, 0);
+        if (!Number.isSafeInteger(body.result.value) || body.result.value !== expected ||
+            body.result.worker !== "synthetic-python-1" ||
+            Object.keys(body.result).sort().join(",") !== "value,worker") return { invalid_result: true };
+        const resultJson = canonicalJson(body.result);
+        this.sql.exec(`UPDATE tasks SET status='completed', result_json=?, result_sha256=?,
+          lease_until_ms=NULL, updated_at_ms=? WHERE task_id=? AND claim_id=? AND fence=?`,
+        resultJson, resultHash, now, body.task_id, body.claim_id, row.fence);
+        return { completed: true, status: "completed", result_sha256: resultHash };
+      });
+      if (outcome.missing) return json({ error: "task_not_found" }, 404);
+      if (outcome.conflict) return json({ error: "idempotency_conflict" }, 409);
+      if (outcome.stale) return json({ error: "claim_stale" }, 409);
+      if (outcome.invalid_result) return json({ error: "result_verification_failed" }, 422);
+      return json(outcome, 200);
+    } catch {
+      return json({ error: "completion_failed" }, 503);
+    }
+  }
+
+  async status(url) {
+    const id = url.searchParams.get("task_id");
+    if (!taskId(id)) return json({ error: "invalid_task_id" }, 400);
+    try {
+      const row = this.sql.exec(`SELECT t.task_id,t.status,t.attempts,t.fence,t.result_json,t.result_sha256,
+        t.created_at_ms,t.updated_at_ms,EXISTS(SELECT 1 FROM queue_receipts q WHERE q.task_id=t.task_id) AS queue_delivered
+        FROM tasks t WHERE t.task_id=?`, id).toArray()[0];
+      if (!row) return json({ error: "task_not_found" }, 404);
+      return json({ ...row, result: row.result_json ? JSON.parse(row.result_json) : null });
+    } catch {
+      return json({ error: "status_failed" }, 503);
+    }
+  }
+
+  async queueReceived(request) {
+    let body;
+    try { body = await readJson(request); } catch {
+      return json({ error: "invalid_json" }, 400);
+    }
+    if (!taskId(body.task_id)) return json({ error: "invalid_task_id" }, 400);
+    try {
+      const outcome = this.ctx.storage.transactionSync(() => {
+        const task = this.sql.exec("SELECT task_id FROM tasks WHERE task_id=?", body.task_id).toArray()[0];
+        if (!task) return { missing: true };
+        this.sql.exec("INSERT OR IGNORE INTO queue_receipts(task_id,received_at_ms) VALUES (?,?)", body.task_id, Date.now());
+        return { received: true };
+      });
+      if (outcome.missing) return json({ error: "task_not_found" }, 404);
+      return json(outcome, 200);
+    } catch {
+      return json({ error: "queue_receipt_failed" }, 503);
+    }
+  }
+}

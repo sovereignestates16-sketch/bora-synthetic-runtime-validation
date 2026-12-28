@@ -1,0 +1,52 @@
+name: Synthetic local Workers runtime validation
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: synthetic-runtime-${{ github.repository }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  local-runtime:
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out the approved source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Set up pinned Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 26.15.1
+          cache: false
+
+      - name: Bootstrap a lockfile from exact Wrangler version
+        run: npm install --package-lock-only --ignore-scripts --no-audit --no-fund
+
+      - name: Install only from the generated lockfile
+        run: npm ci --no-audit --no-fund
+
+      - name: Verify pinned toolchain and lockfile
+        run: |
+          test "$(node --version)" = "v26.15.1"
+          test "$(npm --version)" = "11.12.1"
+          ./node_modules/.bin/wrangler --version
+          node -e 'const fs = require("node:fs"); if (JSON.parse(fs.readFileSync("node_modules/wrangler/package.json", "utf8")).version !== "4.176.1") process.exit(1)'
+          test -f package-lock.json
+          node -e 'const fs = require("node:fs"); const lock = JSON.parse(fs.readFileSync("package-lock.json", "utf8")); if (lock.lockfileVersion !== 3 || lock.packages?.["node_modules/wrangler"]?.version !== "4.176.1") process.exit(1)'
+          npm ls --depth=0
+          shasum -a 256 package-lock.json
+          cat package-lock.json >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Run synthetic Worker tests and local runtime rehearsal
+        run: npm test
+        env:
+          WRANGLER_SEND_METRICS: "false"
+          NO_COLOR: "1"

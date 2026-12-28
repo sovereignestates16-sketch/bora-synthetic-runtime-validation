@@ -1,0 +1,32 @@
+{
+  "name": "bora-synthetic-runtime-validation",
+  "main": "src/worker.mjs",
+  "compatibility_date": "2026-12-28",
+  "workers_dev": false,
+  "durable_objects": {
+    "bindings": [
+      { "name": "COORDINATOR", "class_name": "Coordinator" }
+    ]
+  },
+  "migrations": [
+    { "tag": "v1", "new_sqlite_classes": ["Coordinator"] }
+  ],
+  "queues": {
+    "consumers": [
+      {
+        "queue": "bora-synthetic-runtime-validation-queue",
+        "max_batch_size": 1,
+        "max_batch_timeout": 1,
+        "max_retries": 1
+      }
+    ],
+    "producers": [
+      { "binding": "TASK_QUEUE", "queue": "bora-synthetic-runtime-validation-queue" }
+    ]
+  },
+  "vars": {
+    "PILOT_TENANT": "synthetic",
+    "PILOT_PUBLISHER_TOKEN": "synthetic-local-publisher-token",
+    "PILOT_WORKER_TOKEN": "synthetic-local-worker-token"
+  }
+}
