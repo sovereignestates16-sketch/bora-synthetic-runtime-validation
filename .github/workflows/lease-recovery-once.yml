@@ -1,0 +1,45 @@
+name: One-time synthetic lease recovery
+
+on:
+  workflow_dispatch:
+    inputs:
+      expected_worker_version:
+        description: Exact immutable Cloudflare Worker version ID approved for this run
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bora-lease-recovery-single-task-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  lease-recovery:
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - name: Check out the approved source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up pinned Python runtime
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: 3.12.10
+
+      - name: Run the one-shot synthetic lease recovery probe
+        run: python scripts/lease_recovery_verify.py --live
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          # Required for the script's exact active-version preflight; APR-0341 is a hard prerequisite.
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          EXPECTED_WORKER_VERSION: ${{ inputs.expected_worker_version }}
+          # Fixed task identity makes any post-submit duplicate dispatch fail closed before reseeding.
+          GITHUB_RUN_ID: "2026122901"
+          PILOT_BASE_URL: ${{ vars.PILOT_BASE_URL }}
+          PILOT_PUBLISHER_TOKEN: ${{ secrets.PILOT_PUBLISHER_TOKEN }}
+          PILOT_WORKER_TOKEN: ${{ secrets.PILOT_WORKER_TOKEN }}
