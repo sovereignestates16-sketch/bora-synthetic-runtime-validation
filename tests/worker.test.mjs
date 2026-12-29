@@ -184,6 +184,7 @@ class SeedSQLFake {
   exec(statement, ...args) {
     const sql = statement.replace(/\s+/g, " ").trim().toUpperCase();
     if (sql.startsWith("CREATE TABLE IF NOT EXISTS")) return { toArray: () => [] };
+    if (sql.startsWith("SELECT O.TASK_ID,T.FENCE FROM OUTBOX O JOIN TASKS T")) return { toArray: () => [] };
     const pragma = sql.match(/^PRAGMA TABLE_INFO\((OUTBOX|QUEUE_RECEIPTS)\)$/);
     if (pragma) return { toArray: () => this.schema[pragma[1].toLowerCase()].map(name => ({ name })) };
     const alter = sql.match(/^ALTER TABLE (OUTBOX|QUEUE_RECEIPTS) ADD COLUMN DELIVERY_GENERATION/);
@@ -294,6 +295,20 @@ class RecoverySQLFake {
       return { toArray: () => [...this.tasks.values()]
         .filter(task => task.status === "running" && task.lease_until_ms <= args[0])
         .map(task => ({ task_id: task.task_id, attempts: task.attempts })) };
+    }
+    if (sql.startsWith("select o.task_id,t.fence from outbox o join tasks t")) {
+      return { toArray: () => [...this.outbox].flatMap(([taskId, outbox]) => {
+        const task = this.tasks.get(taskId);
+        return task?.status === "queued" && task.fence > 0 && outbox.delivery_generation <= task.fence
+          ? [{ task_id: taskId, fence: task.fence }] : [];
+      }) };
+    }
+    if (sql.startsWith("update outbox set attempts=0,sent_at_ms=null,delivery_generation=?")) {
+      const row = this.outbox.get(args[1]);
+      if (row && row.delivery_generation <= args[2]) {
+        Object.assign(row, { attempts: 0, sent_at_ms: null, delivery_generation: args[0] });
+      }
+      return { toArray: () => [] };
     }
     if (sql.startsWith("select status,attempts,lease_until_ms from tasks where task_id=?")) {
       const task = this.tasks.get(args[0]);
@@ -464,6 +479,24 @@ test("expired lease rejects an old Queue generation and exposes only the fresh r
   assert.ok(deliveredStatus.queue_received_at_ms > oldReceiptAt, "retry must have a fresh receipt timestamp");
   assert.equal(deliveredStatus.status, "queued");
   assert.equal(deliveredStatus.result, null);
+});
+
+test("legacy schema upgrade fences a queued retry and clears its c8 receipt", async () => {
+  const task = { task_id: validTask.task_id, status: "queued", attempts: 1, fence: 1,
+    result_json: null, result_sha256: null };
+  const oldReceiptAt = Date.now() - 2_000;
+  const outbox = new Map([[task.task_id, { attempts: 1, sent_at_ms: oldReceiptAt, delivery_generation: 1 }]]);
+  const receipts = new Map([[task.task_id, { delivery_generation: 1, received_at_ms: oldReceiptAt }]]);
+  const sql = new RecoverySQLFake(new Map([[task.task_id, task]]), outbox, receipts);
+  const state = { storage: { sql, transactionSync(operation) { return operation(); } },
+    blockConcurrencyWhile(operation) { return operation(); } };
+  const coordinator = new Coordinator(state, {});
+
+  await coordinator.ready;
+
+  assert.equal(outbox.get(task.task_id).delivery_generation, 2);
+  assert.equal(outbox.get(task.task_id).sent_at_ms, null);
+  assert.equal(receipts.has(task.task_id), false);
 });
 
 test("alarm marks an expired claim dead at the configured attempt limit", async () => {

@@ -217,6 +217,21 @@ export class Coordinator {
           this.sql.exec(`ALTER TABLE ${table} ADD COLUMN delivery_generation INTEGER NOT NULL DEFAULT 1`);
         }
       }
+      // c8 may already have a queued-after-claim row with a stale receipt. Its
+      // schema cannot distinguish that receipt from the initial generation, so
+      // fence these legacy rows forward and make them pending exactly once.
+      this.ctx.storage.transactionSync(() => {
+        const legacyRetries = this.sql.exec(`SELECT o.task_id,t.fence FROM outbox o
+          JOIN tasks t ON t.task_id=o.task_id
+          WHERE t.status='queued' AND t.fence>0 AND o.delivery_generation<=t.fence`).toArray();
+        for (const row of legacyRetries) {
+          const generation = row.fence + 1;
+          this.sql.exec(`UPDATE outbox SET attempts=0,sent_at_ms=NULL,delivery_generation=?
+            WHERE task_id=? AND delivery_generation<=?`, generation, row.task_id, row.fence);
+          this.sql.exec("DELETE FROM queue_receipts WHERE task_id=? AND delivery_generation < ?",
+            row.task_id, generation);
+        }
+      });
     });
   }
 
