@@ -11,6 +11,45 @@ from urllib.parse import urlparse
 from urllib.request import Request, urlopen
 
 
+def _safe_http_error_detail(error, redactions=()):
+    """Return bounded response metadata without logging response/request secrets."""
+    allowed_headers = ("cf-ray", "cf-mitigated", "server", "content-type")
+    details = [f"HTTP {error.code}"]
+    headers = error.headers or {}
+    normalized_headers = {
+        str(name).lower(): value for name, value in headers.items()
+    }
+    for name in allowed_headers:
+        value = normalized_headers.get(name)
+        if value:
+            # Treat response headers as attacker-controlled. Emit only values
+            # matching narrow formats so a reflected bearer token cannot enter
+            # CI logs even through an otherwise allowlisted header.
+            raw_value = " ".join(str(value).split()).lower()
+            if any(
+                secret and (
+                    str(secret).lower() in raw_value or
+                    raw_value in str(secret).lower()
+                )
+                for secret in redactions
+            ):
+                continue
+            if name == "cf-ray" and re.fullmatch(r"[a-f0-9]{16}-[a-z]{3}", raw_value):
+                safe_value = raw_value
+            elif name == "cf-mitigated" and raw_value == "challenge":
+                safe_value = raw_value
+            elif name == "server" and raw_value in {"cloudflare", "nginx", "envoy"}:
+                safe_value = raw_value
+            elif name == "content-type" and raw_value in {
+                "application/json", "application/problem+json", "text/html",
+            }:
+                safe_value = raw_value
+            else:
+                continue
+            details.append(f"{name}={safe_value}")
+    return "; ".join(details)
+
+
 def request_json(base_url, path, token, method="GET", body=None):
     data = None if body is None else json.dumps(body, separators=(",", ":")).encode()
     request = Request(
@@ -27,7 +66,16 @@ def request_json(base_url, path, token, method="GET", body=None):
         with urlopen(request, timeout=5) as response:
             return response.status, json.loads(response.read())
     except HTTPError as error:
-        raise RuntimeError(f"pilot request returned HTTP {error.code}") from None
+        # Do not include the response body, arbitrary headers, request headers,
+        # or the bearer token in CI logs. The allowlist gives enough evidence
+        # to distinguish common edge challenges while remaining fail-closed.
+        try:
+            detail = _safe_http_error_detail(error, redactions=(token,))
+        finally:
+            error.close()
+        raise RuntimeError(
+            "pilot request rejected: " + detail
+        ) from None
     except (URLError, TimeoutError) as error:
         raise RuntimeError(f"pilot request failed: {type(error).__name__}") from None
 

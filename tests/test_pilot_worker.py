@@ -5,7 +5,9 @@ import json
 import os
 import sys
 import unittest
+from io import BytesIO
 from pathlib import Path
+from urllib.error import HTTPError
 from unittest.mock import patch
 
 ROOT = os.path.dirname(os.path.dirname(__file__))
@@ -14,6 +16,85 @@ from scripts import pilot_worker
 
 
 class PilotWorkerTests(unittest.TestCase):
+    def test_http_error_logs_only_allowlisted_bounded_metadata(self):
+        secret = "publisher-secret-for-redaction-test"
+        headers = {
+            "CF-Ray": "0123456789abcdef-LAX",
+            "CF-Mitigated": "challenge",
+            "Server": "cloudflare",
+            "Content-Type": "text/html",
+            "Set-Cookie": "session=" + secret,
+            "X-Debug": "private diagnostic value",
+        }
+        error = HTTPError(
+            "https://example.invalid/pilot/tasks", 403, "Forbidden", headers,
+            BytesIO(("response echoed " + secret).encode()),
+        )
+        with patch.object(pilot_worker, "urlopen", side_effect=error):
+            with self.assertRaises(RuntimeError) as raised:
+                pilot_worker.request_json(
+                    "https://example.invalid", "/pilot/tasks", secret,
+                    "POST", {"task_id": "synthetic"},
+                )
+
+        message = str(raised.exception)
+        self.assertIn("HTTP 403", message)
+        self.assertIn("cf-ray=0123456789abcdef-lax", message)
+        self.assertIn("cf-mitigated=challenge", message)
+        self.assertIn("server=cloudflare", message)
+        self.assertNotIn(secret, message)
+        self.assertNotIn("response echoed", message)
+        self.assertNotIn("Set-Cookie", message)
+        self.assertNotIn("private diagnostic value", message)
+        self.assertTrue(error.fp.closed)
+        error.close()
+
+    def test_http_error_metadata_is_length_bounded(self):
+        error = HTTPError(
+            "https://example.invalid/pilot/tasks", 403, "Forbidden",
+            {"CF-Ray": "0123456789abcdef-LAX"}, BytesIO(b"ignored"),
+        )
+        with patch.object(pilot_worker, "urlopen", side_effect=error):
+            with self.assertRaises(RuntimeError) as raised:
+                pilot_worker.request_json(
+                    "https://example.invalid", "/pilot/tasks", "test-token",
+                )
+        self.assertLessEqual(len(str(raised.exception)), 140)
+        self.assertTrue(error.fp.closed)
+        error.close()
+
+    def test_reflected_secret_in_allowlisted_header_is_not_logged(self):
+        secret = "publisher-secret-for-redaction-test"
+        error = HTTPError(
+            "https://example.invalid/pilot/tasks", 403, "Forbidden",
+            {"Server": secret, "CF-Ray": secret, "Content-Type": secret},
+            BytesIO(b"ignored"),
+        )
+        with patch.object(pilot_worker, "urlopen", side_effect=error):
+            with self.assertRaises(RuntimeError) as raised:
+                pilot_worker.request_json(
+                    "https://example.invalid", "/pilot/tasks", secret,
+                )
+        self.assertEqual(str(raised.exception), "pilot request rejected: HTTP 403")
+        self.assertTrue(error.fp.closed)
+        error.close()
+
+    def test_partial_token_echo_in_cf_ray_is_not_logged(self):
+        echoed_header = "0123456789abcdef-lax"
+        secret = "worker-token-prefix-" + echoed_header + "-suffix"
+        error = HTTPError(
+            "https://example.invalid/pilot/tasks", 403, "Forbidden",
+            {"CF-Ray": echoed_header}, BytesIO(b"ignored"),
+        )
+        with patch.object(pilot_worker, "urlopen", side_effect=error):
+            with self.assertRaises(RuntimeError) as raised:
+                pilot_worker.request_json(
+                    "https://example.invalid", "/pilot/tasks", secret,
+                )
+        self.assertNotIn(echoed_header, str(raised.exception))
+        self.assertTrue(error.fp.closed)
+        error.close()
+
     def test_remote_worker_completes_only_fixed_synthetic_sum(self):
         calls = []
         result = {"value": 5, "worker": "synthetic-python-1"}
