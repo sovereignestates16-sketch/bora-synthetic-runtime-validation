@@ -16,7 +16,7 @@ npm test
 
 `npm test` runs the Worker API unit tests and the local Durable Object/Queue binding rehearsal. The runtime test starts Wrangler in local mode, sends one synthetic task through local HTTP, verifies claim and completion in SQLite-backed Durable Object storage, then terminates the local process.
 
-The GitHub workflows are manual only. Their token permission is read-only repository contents. They do not read secrets, upload artifacts, use environments, run on a schedule, or call deployment commands.
+The local runtime validation and one-time pilot workflows are manual only and do not deploy. `worker-autowake.yml` is a separate scheduled worker candidate, guarded by the repository variable `PILOT_AUTOWAKE_ENABLED=true`; with the variable unset, the scheduled job does not start and does not receive its Worker token. The candidate has read-only repository permissions, does not use the publisher token, and runs the bounded synthetic claim-next loop. It is not published or activated. GitHub scheduling can be delayed and is not a persistent-host guarantee; see `PILOT.md`.
 
 ## Remote worker polling contract
 
