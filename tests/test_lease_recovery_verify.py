@@ -139,8 +139,11 @@ class LeaseRecoveryVerifyTests(unittest.TestCase):
     def test_existing_task_id_stops_without_resubmission(self):
         transport = FakeTransport(initial_exists=True)
         args, _, _ = self.inputs(transport)
+        args["run_id"] = "2026122901"
         with self.assertRaisesRegex(ProbeError, "may already exist"):
             verify_recovery(**args)
+        self.assertTrue(any(call[1].endswith("/worker/status?task_id=synthetic-lease-verify-2026122901")
+                            for call in transport.calls))
         self.assertFalse(any(call[1].endswith("/pilot/tasks") for call in transport.calls))
 
     def test_duplicate_or_uncertain_submission_is_not_retried(self):

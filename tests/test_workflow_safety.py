@@ -69,9 +69,12 @@ class LeaseRecoveryWorkflowSafetyTests(unittest.TestCase):
             "CLOUDFLARE_ACCOUNT_ID", "CLOUDFLARE_API_TOKEN", "PILOT_BASE_URL",
             "PILOT_PUBLISHER_TOKEN", "PILOT_WORKER_TOKEN", "expected_worker_version",
         })
+        self.assertIn("github.sha == inputs.expected_source_commit", self.text)
+        self.assertIn("expected_source_commit:", self.text)
         self.assertIn("expected_worker_version:", self.text)
         self.assertIn("required: true", self.text)
         self.assertIn("APR-0341 is a hard prerequisite", self.text)
+        self.assertIn("environment: bora-cloud-deploy", self.text)
         self.assertNotIn("vars.CLOUDFLARE_API_TOKEN", self.text)
 
     def test_wrapper_runs_only_the_reviewed_probe(self):
