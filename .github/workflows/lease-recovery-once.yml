@@ -37,8 +37,8 @@ jobs:
           python-version: 3.12.10
 
       - name: Run the one-shot synthetic lease recovery probe
-        # Fixed task ID makes any post-submit duplicate dispatch fail closed before reseeding.
-        run: python scripts/lease_recovery_verify.py --live --run-id 2026122901
+        # APR-specific ID means a second dispatch hits the existing-task check and stops.
+        run: python scripts/lease_recovery_verify.py --live --run-id 202612290343
         env:
           CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
           # Required for the script's exact active-version preflight; APR-0341 is a hard prerequisite.
