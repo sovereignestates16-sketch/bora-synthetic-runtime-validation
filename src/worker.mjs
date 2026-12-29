@@ -159,7 +159,10 @@ export default {
   async queue(batch, env) {
     for (const message of batch.messages) {
       const id = message.body?.task_id;
-      const generation = message.body?.delivery_generation;
+      // c8 Queue deliveries created before this protocol have no generation field;
+      // interpret those as generation 1 so deployment does not strand in-flight work.
+      const generation = message.body?.delivery_generation === undefined
+        ? 1 : message.body.delivery_generation;
       if (!taskId(id) || !Number.isSafeInteger(generation) || generation < 1) {
         message.retry({ delaySeconds: 1 });
         continue;
@@ -291,6 +294,8 @@ export class Coordinator {
           // Advance the durable delivery generation atomically with requeue.
           // Delayed/duplicate Queue messages from older generations are rejected.
           const generation = task.attempts + 1;
+          this.sql.exec("DELETE FROM queue_receipts WHERE task_id=? AND delivery_generation < ?",
+            task.task_id, generation);
           this.sql.exec(`INSERT INTO outbox(task_id,attempts,sent_at_ms,delivery_generation) VALUES (?,0,NULL,?)
             ON CONFLICT(task_id) DO UPDATE SET attempts=0,sent_at_ms=NULL,
               delivery_generation=excluded.delivery_generation`, task.task_id, generation);

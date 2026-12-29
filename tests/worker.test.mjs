@@ -149,13 +149,15 @@ test("Queue handler acknowledges only after durable receipt", async () => {
   let retried = 0;
   await worker.queue({ messages: [
     { body: { task_id: validTask.task_id, delivery_generation: 1 }, ack() { acknowledged += 1; }, retry() { retried += 1; } },
+    { body: { task_id: validTask.task_id }, ack() { acknowledged += 1; }, retry() { retried += 1; } },
     { body: { task_id: "deal-123" }, ack() { acknowledged += 1; }, retry() { retried += 1; } },
   ] }, state.env);
-  assert.equal(state.calls.length, 1);
+  assert.equal(state.calls.length, 2);
   assert.equal(state.calls[0].url.pathname, "/queue-received");
   assert.equal(state.calls[0].request.method, "POST");
   assert.deepEqual(await state.calls[0].request.clone().json(), { task_id: validTask.task_id, delivery_generation: 1 });
-  assert.equal(acknowledged, 1);
+  assert.deepEqual(await state.calls[1].request.clone().json(), { task_id: validTask.task_id, delivery_generation: 1 });
+  assert.equal(acknowledged, 2);
   assert.equal(retried, 1);
 
   const unavailable = environment({ queueReceiptStatus: 503 });
@@ -311,6 +313,11 @@ class RecoverySQLFake {
       if (changed) Object.assign(task, { status: "queued", claim_id: null, lease_until_ms: null, updated_at_ms: args[0] });
       return { changes: changed ? 1 : 0, toArray: () => [] };
     }
+    if (sql.startsWith("delete from queue_receipts where task_id=? and delivery_generation < ?")) {
+      const receipt = this.receipts.get(args[0]);
+      if (receipt && receipt.delivery_generation < args[1]) this.receipts.delete(args[0]);
+      return { toArray: () => [] };
+    }
     if (sql.startsWith("insert into outbox(task_id,attempts,sent_at_ms,delivery_generation)")) {
       const existing = this.outbox.get(args[0]);
       const generation = args[1];
@@ -425,6 +432,7 @@ test("expired lease rejects an old Queue generation and exposes only the fresh r
   assert.equal(task.result_json, null, "recovery must not complete the task");
   assert.deepEqual(sent, [{ task_id: task.task_id, delivery_generation: 2 }]);
   assert.equal(outbox.get(task.task_id).delivery_generation, 2, "retry must advance the delivery generation");
+  assert.equal(receipts.has(task.task_id), false, "requeue must atomically remove the old receipt");
   assert.notEqual(outbox.get(task.task_id).sent_at_ms, null);
 
   const beforeReceipt = await coordinator.status(new URL(`https://coordinator.internal/status?task_id=${task.task_id}`));
@@ -440,7 +448,7 @@ test("expired lease rejects an old Queue generation and exposes only the fresh r
   }));
   assert.equal(staleReceipt.status, 200);
   assert.deepEqual(await staleReceipt.json(), { stale_delivery: true });
-  assert.equal(receipts.get(task.task_id).delivery_generation, 1, "stale delivery must not replace receipt generation");
+  assert.equal(receipts.has(task.task_id), false, "stale delivery must not recreate an old-generation receipt");
 
   const receipt = await coordinator.queueReceived(new Request("https://coordinator.internal/queue-received", {
     method: "POST", headers: { "content-type": "application/json" },
