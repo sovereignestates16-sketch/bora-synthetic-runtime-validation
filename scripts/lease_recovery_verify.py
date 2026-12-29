@@ -109,10 +109,10 @@ def verify_recovery(*, run_id: str, expected_worker_version: str, account_id: st
                     sleep: Callable[[float], None] = time.sleep,
                     queue_wait_ms: int = QUEUE_WAIT_MS,
                     recovery_wait_ms: int = RECOVERY_WAIT_MS) -> dict:
-    """Submit one fixed synthetic task, abandon one lease, verify alarm requeue and fresh Queue receipt.
+    """Submit one fixed synthetic task, verify alarm requeue, then complete that same task.
 
-    This deliberately never calls /worker/complete. A rerun uses the same task ID and
-    fails closed if that ID already exists, so uncertain first submits cannot duplicate work.
+    It makes no more than one seed, two claims, and one completion. A rerun uses the same
+    task ID and fails closed if that ID already exists, so uncertain submits cannot duplicate work.
     """
     if not RUN_ID_RE.fullmatch(run_id):
         raise ProbeError("workflow run ID must contain decimal digits only; stopped")
@@ -171,7 +171,8 @@ def verify_recovery(*, run_id: str, expected_worker_version: str, account_id: st
 
     claim = _worker_request(base_url, "POST", "/worker/claim", worker_token,
                             {"task_id": task_id}, 200, "single task claim", transport)
-    if claim.get("status") != "running" or not isinstance(claim.get("lease_until_ms"), int) \
+    if claim.get("claimed") is not True or claim.get("task_id") != task_id or claim.get("fence") != 1 \
+            or not isinstance(claim.get("lease_until_ms"), int) \
             or not isinstance(claim.get("claim_id"), str) or len(claim["claim_id"]) < 16:
         raise ProbeError("claim response did not contain a valid running lease; stopped")
     lease_until = claim["lease_until_ms"]
@@ -185,19 +186,43 @@ def verify_recovery(*, run_id: str, expected_worker_version: str, account_id: st
                                  None, 200, "recovered task status", transport)
         receipt_at = status.get("queue_received_at_ms")
         generation = status.get("queue_delivery_generation")
-        if (status.get("status") == "queued" and status.get("attempts") == 1 and
+        if (status.get("status") == "queued" and status.get("attempts") == 1 and status.get("fence") == 1 and
                 status.get("queue_delivered") in (1, True) and isinstance(receipt_at, int) and
                 isinstance(generation, int) and generation > 1 and
                 status.get("queue_received_generation") == generation and
                 receipt_at > first_receipt_at and status.get("result") is None):
-            return {"task_id": task_id, "status": "queued", "attempts": 1,
-                    "initial_receipt_at_ms": first_receipt_at, "fresh_receipt_at_ms": receipt_at,
-                    "queue_delivery_generation": generation,
-                    "expected_worker_version": expected_worker_version, "completed": False}
+            fresh_receipt_at = receipt_at
+            break
         if status.get("status") not in ("running", "queued") or status.get("result") is not None:
             raise ProbeError("task entered an unexpected or completed state during recovery; stopped")
         sleep(min(POLL_INTERVAL_MS, max(0, recovery_deadline - now())) / 1000)
-    raise ProbeError("lease recovery and fresh Queue receipt were not verified before timeout")
+    else:
+        raise ProbeError("lease recovery and fresh Queue receipt were not verified before timeout")
+
+    # Claim the requeued task exactly once, then complete only this same synthetic task.
+    retry_claim = _worker_request(base_url, "POST", "/worker/claim", worker_token,
+                                  {"task_id": task_id}, 200, "recovered task claim", transport)
+    if retry_claim.get("claimed") is not True or retry_claim.get("task_id") != task_id \
+            or retry_claim.get("fence") != 2 or not isinstance(retry_claim.get("claim_id"), str) \
+            or len(retry_claim["claim_id"]) < 16 or not isinstance(retry_claim.get("lease_until_ms"), int):
+        raise ProbeError("recovered claim response did not contain the expected second fence; stopped")
+    completion = _worker_request(base_url, "POST", "/worker/complete", worker_token,
+                                 {"task_id": task_id, "claim_id": retry_claim["claim_id"],
+                                  "result": {"value": 5, "worker": "synthetic-python-1"}},
+                                 200, "synthetic task completion", transport)
+    if completion.get("completed") is not True:
+        raise ProbeError("synthetic task completion was not acknowledged; stopped without retry")
+    final = _worker_request(base_url, "GET", f"/worker/status?task_id={task_id}", worker_token,
+                            None, 200, "terminal task status", transport)
+    if (final.get("status") != "completed" or final.get("attempts") != 2 or final.get("fence") != 2 or
+            final.get("result") != {"value": 5, "worker": "synthetic-python-1"} or
+            final.get("queue_delivery_generation") != generation or
+            final.get("queue_received_generation") != generation):
+        raise ProbeError("final completed state did not match the synthetic task and fences; stopped")
+    return {"task_id": task_id, "status": "completed", "attempts": 2, "fence": 2,
+            "initial_receipt_at_ms": first_receipt_at, "fresh_receipt_at_ms": fresh_receipt_at,
+            "queue_delivery_generation": generation, "completed": True,
+            "expected_worker_version": expected_worker_version}
 
 
 def main(argv: list[str] | None = None) -> int:

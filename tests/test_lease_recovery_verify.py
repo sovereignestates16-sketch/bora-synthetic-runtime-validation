@@ -6,14 +6,17 @@ from scripts.lease_recovery_verify import DEFAULT_BASE_URL, ProbeError, verify_r
 
 class FakeTransport:
     def __init__(self, *, expected_version="worker-version-1", initial_exists=False,
-                 duplicate_seed=False, fresh_receipt=True, split_traffic=False):
+                 duplicate_seed=False, fresh_receipt=True, split_traffic=False,
+                 completion_fails=False):
         self.calls = []
         self.task_exists = initial_exists
         self.seeded = False
-        self.claimed = False
+        self.claim_count = 0
+        self.completed = False
         self.after_claim_statuses = 0
         self.duplicate_seed = duplicate_seed
         self.fresh_receipt = fresh_receipt
+        self.completion_fails = completion_fails
         active_versions = [
             {"version_id": expected_version, "percentage": 50},
             {"version_id": "worker-version-previous", "percentage": 50},
@@ -32,27 +35,32 @@ class FakeTransport:
             if not self.seeded:
                 return 200, json.dumps({"status": "queued", "queue_delivered": 1,
                                         "queue_delivery_generation": 1, "queue_received_generation": 1,
-                                        "queue_received_at_ms": 1001, "attempts": 0,
+                                        "queue_received_at_ms": 1001, "attempts": 0, "fence": 0,
                                         "result": None}).encode()
-            if not self.claimed:
+            if self.completed:
+                return 200, json.dumps({"status": "completed", "queue_delivered": 1,
+                                        "queue_delivery_generation": 2, "queue_received_generation": 2,
+                                        "queue_received_at_ms": 62001, "attempts": 2, "fence": 2,
+                                        "result": {"value": 5, "worker": "synthetic-python-1"}}).encode()
+            if self.claim_count == 0:
                 return 200, json.dumps({"status": "queued", "queue_delivered": 1,
                                         "queue_delivery_generation": 1, "queue_received_generation": 1,
-                                        "queue_received_at_ms": 1001, "attempts": 0,
+                                        "queue_received_at_ms": 1001, "attempts": 0, "fence": 0,
                                         "result": None}).encode()
             self.after_claim_statuses += 1
             if self.after_claim_statuses == 1:
                 return 200, json.dumps({"status": "queued", "queue_delivered": 0,
                                         "queue_delivery_generation": 2, "queue_received_generation": None,
-                                        "queue_received_at_ms": None, "attempts": 1,
+                                        "queue_received_at_ms": None, "attempts": 1, "fence": 1,
                                         "result": None}).encode()
             if self.fresh_receipt:
                 return 200, json.dumps({"status": "queued", "queue_delivered": 1,
                                         "queue_delivery_generation": 2, "queue_received_generation": 2,
-                                        "queue_received_at_ms": 62001, "attempts": 1,
+                                        "queue_received_at_ms": 62001, "attempts": 1, "fence": 1,
                                         "result": None}).encode()
             return 200, json.dumps({"status": "queued", "queue_delivered": 0,
                                     "queue_delivery_generation": 2, "queue_received_generation": None,
-                                    "queue_received_at_ms": None, "attempts": 1,
+                                    "queue_received_at_ms": None, "attempts": 1, "fence": 1,
                                     "result": None}).encode()
         if method == "POST" and url.endswith("/pilot/tasks"):
             self.seeded = True
@@ -61,10 +69,16 @@ class FakeTransport:
             return status, json.dumps({"task_id": "synthetic-lease-verify-42",
                                       "duplicate": self.duplicate_seed}).encode()
         if method == "POST" and url.endswith("/worker/claim"):
-            self.claimed = True
-            return 200, b'{"status":"running","claim_id":"synthetic-claim-12345678","lease_until_ms":61000}'
-        if url.endswith("/worker/complete"):
-            return 200, b'{"completed":true}'
+            self.claim_count += 1
+            fence = self.claim_count
+            return 200, json.dumps({"claimed": True, "task_id": "synthetic-lease-verify-42",
+                                    "fence": fence, "claim_id": f"synthetic-claim-{fence:016d}",
+                                    "lease_until_ms": 61000 * fence}).encode()
+        if method == "POST" and url.endswith("/worker/complete"):
+            if self.completion_fails:
+                return 503, b'{"error":"completion_failed"}'
+            self.completed = True
+            return 200, b'{"completed":true,"status":"completed"}'
         raise AssertionError(f"unexpected request: {method} {url}")
 
 
@@ -82,21 +96,29 @@ class LeaseRecoveryVerifyTests(unittest.TestCase):
                     worker_token="synthetic-worker-token", transport=transport,
                     now_ms=lambda: now[0], sleep=sleep), now, sleeps
 
-    def test_one_task_requeues_with_fresh_receipt_without_completion(self):
+    def test_one_task_requeues_with_fresh_receipt_then_completes_same_task(self):
         transport = FakeTransport()
         args, now, sleeps = self.inputs(transport)
         result = verify_recovery(**args)
 
         self.assertEqual(result["task_id"], "synthetic-lease-verify-42")
-        self.assertEqual(result["status"], "queued")
-        self.assertEqual(result["attempts"], 1)
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(result["attempts"], 2)
+        self.assertEqual(result["fence"], 2)
         self.assertEqual(result["queue_delivery_generation"], 2)
         self.assertGreater(result["fresh_receipt_at_ms"], result["initial_receipt_at_ms"])
-        self.assertFalse(result["completed"])
+        self.assertTrue(result["completed"])
         paths = [call[1].split("?", 1)[0] for call in transport.calls]
         self.assertEqual(paths.count(DEFAULT_BASE_URL + "/pilot/tasks"), 1)
-        self.assertEqual(paths.count(DEFAULT_BASE_URL + "/worker/claim"), 1)
-        self.assertNotIn(DEFAULT_BASE_URL + "/worker/complete", paths)
+        self.assertEqual(paths.count(DEFAULT_BASE_URL + "/worker/claim"), 2)
+        self.assertEqual(paths.count(DEFAULT_BASE_URL + "/worker/complete"), 1)
+        completion_call = next(call for call in transport.calls if call[1].endswith("/worker/complete"))
+        completion_body = json.loads(completion_call[3])
+        self.assertEqual(completion_body, {
+            "task_id": "synthetic-lease-verify-42",
+            "claim_id": "synthetic-claim-0000000000000002",
+            "result": {"value": 5, "worker": "synthetic-python-1"},
+        })
         self.assertGreaterEqual(now[0], 62000)
         self.assertGreaterEqual(len(sleeps), 2)
 
@@ -129,7 +151,7 @@ class LeaseRecoveryVerifyTests(unittest.TestCase):
         self.assertEqual(sum(call[1].endswith("/pilot/tasks") for call in transport.calls), 1)
         self.assertFalse(any(call[1].endswith("/worker/claim") for call in transport.calls))
 
-    def test_missing_fresh_receipt_stops_without_completing_or_resubmitting(self):
+    def test_missing_fresh_receipt_stops_before_second_claim_completion_or_resubmit(self):
         transport = FakeTransport(fresh_receipt=False)
         args, _, _ = self.inputs(transport)
         args["recovery_wait_ms"] = 2000
@@ -138,6 +160,15 @@ class LeaseRecoveryVerifyTests(unittest.TestCase):
         paths = [call[1].split("?", 1)[0] for call in transport.calls]
         self.assertEqual(paths.count(DEFAULT_BASE_URL + "/pilot/tasks"), 1)
         self.assertNotIn(DEFAULT_BASE_URL + "/worker/complete", paths)
+
+    def test_completion_failure_is_not_retried(self):
+        transport = FakeTransport(completion_fails=True)
+        args, _, _ = self.inputs(transport)
+        with self.assertRaisesRegex(ProbeError, "HTTP 503"):
+            verify_recovery(**args)
+        paths = [call[1].split("?", 1)[0] for call in transport.calls]
+        self.assertEqual(paths.count(DEFAULT_BASE_URL + "/worker/claim"), 2)
+        self.assertEqual(paths.count(DEFAULT_BASE_URL + "/worker/complete"), 1)
 
     def test_unapproved_base_url_fails_before_any_network_call(self):
         transport = FakeTransport()
