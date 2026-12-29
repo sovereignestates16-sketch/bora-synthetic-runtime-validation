@@ -148,13 +148,13 @@ test("Queue handler acknowledges only after durable receipt", async () => {
   let acknowledged = 0;
   let retried = 0;
   await worker.queue({ messages: [
-    { body: { task_id: validTask.task_id }, ack() { acknowledged += 1; }, retry() { retried += 1; } },
+    { body: { task_id: validTask.task_id, delivery_generation: 1 }, ack() { acknowledged += 1; }, retry() { retried += 1; } },
     { body: { task_id: "deal-123" }, ack() { acknowledged += 1; }, retry() { retried += 1; } },
   ] }, state.env);
   assert.equal(state.calls.length, 1);
   assert.equal(state.calls[0].url.pathname, "/queue-received");
   assert.equal(state.calls[0].request.method, "POST");
-  assert.deepEqual(await state.calls[0].request.clone().json(), { task_id: validTask.task_id });
+  assert.deepEqual(await state.calls[0].request.clone().json(), { task_id: validTask.task_id, delivery_generation: 1 });
   assert.equal(acknowledged, 1);
   assert.equal(retried, 1);
 
@@ -162,7 +162,7 @@ test("Queue handler acknowledges only after durable receipt", async () => {
   let unacknowledged = 0;
   let retriedWithoutReceipt = 0;
   await worker.queue({ messages: [
-    { body: { task_id: validTask.task_id }, ack() { unacknowledged += 1; }, retry() { retriedWithoutReceipt += 1; } },
+    { body: { task_id: validTask.task_id, delivery_generation: 1 }, ack() { unacknowledged += 1; }, retry() { retriedWithoutReceipt += 1; } },
   ] }, unavailable.env);
   assert.equal(unavailable.calls.length, 1);
   assert.equal(unacknowledged, 0);
@@ -173,25 +173,45 @@ class SeedSQLFake {
   constructor() {
     this.tasks = new Map();
     this.outbox = new Map();
+    this.schema = {
+      outbox: ["task_id", "attempts", "sent_at_ms"],
+      queue_receipts: ["task_id", "received_at_ms"],
+    };
   }
 
   exec(statement, ...args) {
     const sql = statement.replace(/\s+/g, " ").trim().toUpperCase();
     if (sql.startsWith("CREATE TABLE IF NOT EXISTS")) return { toArray: () => [] };
+    const pragma = sql.match(/^PRAGMA TABLE_INFO\((OUTBOX|QUEUE_RECEIPTS)\)$/);
+    if (pragma) return { toArray: () => this.schema[pragma[1].toLowerCase()].map(name => ({ name })) };
+    const alter = sql.match(/^ALTER TABLE (OUTBOX|QUEUE_RECEIPTS) ADD COLUMN DELIVERY_GENERATION/);
+    if (alter) {
+      this.schema[alter[1].toLowerCase()].push("delivery_generation");
+      return { toArray: () => [] };
+    }
+    if (sql.startsWith("SELECT PAYLOAD_SHA256, STATUS, FENCE FROM TASKS WHERE TASK_ID = ?")) {
+      const row = this.tasks.get(args[0]);
+      return { toArray: () => row ? [{ payload_sha256: row.payload_sha256, status: row.status, fence: row.fence }] : [] };
+    }
     if (sql.startsWith("SELECT PAYLOAD_SHA256, STATUS FROM TASKS WHERE TASK_ID = ?")) {
       const row = this.tasks.get(args[0]);
       return { toArray: () => row ? [{ payload_sha256: row.payload_sha256, status: row.status }] : [] };
     }
-    if (sql.startsWith("SELECT SENT_AT_MS FROM OUTBOX WHERE TASK_ID = ?")) {
+    if (sql.startsWith("SELECT * FROM TASKS WHERE TASK_ID = ?")) {
+      const row = this.tasks.get(args[0]);
+      return { toArray: () => row ? [row] : [] };
+    }
+    if (sql.startsWith("SELECT SENT_AT_MS,DELIVERY_GENERATION FROM OUTBOX WHERE TASK_ID = ?")) {
       const row = this.outbox.get(args[0]);
-      return { toArray: () => row ? [{ sent_at_ms: row.sent_at_ms }] : [] };
+      return { toArray: () => row ? [{ sent_at_ms: row.sent_at_ms, delivery_generation: row.delivery_generation }] : [] };
     }
     if (sql.startsWith("INSERT INTO TASKS")) {
-      this.tasks.set(args[0], { payload_sha256: args[2], status: "queued" });
+      this.tasks.set(args[0], { task_id: args[0], payload_json: args[1], payload_sha256: args[2],
+        status: "queued", attempts: 0, fence: 0, created_at_ms: args[3], updated_at_ms: args[4] });
       return { toArray: () => [] };
     }
     if (sql.startsWith("INSERT INTO OUTBOX")) {
-      this.outbox.set(args[0], { sent_at_ms: null });
+      this.outbox.set(args[0], { sent_at_ms: null, delivery_generation: args[1] ?? 1 });
       return { toArray: () => [] };
     }
     throw new Error(`unsupported fake SQL statement: ${statement}`);
@@ -244,14 +264,30 @@ test("duplicate seed re-arms an outbox left unscheduled by alarm failure", async
 });
 
 class RecoverySQLFake {
-  constructor(tasks, outbox = new Map()) {
+  constructor(tasks, outbox = new Map(), receipts = new Map()) {
     this.tasks = tasks;
     this.outbox = outbox;
+    this.receipts = receipts;
+    // Model the existing deployed c8 schema: the constructor must add these two
+    // columns exactly once before any request can observe the object.
+    this.columns = {
+      outbox: new Set(["task_id", "attempts", "sent_at_ms"]),
+      queue_receipts: new Set(["task_id", "received_at_ms"]),
+    };
   }
 
   exec(statement, ...args) {
     const sql = statement.replace(/\s+/g, " ").trim().toLowerCase();
     if (sql.startsWith("create table if not exists")) return { toArray: () => [] };
+    if (sql.startsWith("pragma table_info(")) {
+      const table = sql.slice("pragma table_info(".length).split(")", 1)[0];
+      return { toArray: () => [...this.columns[table]].map(name => ({ name })) };
+    }
+    if (sql.startsWith("alter table ") && sql.includes(" add column delivery_generation")) {
+      const table = sql.split(/\s+/)[2];
+      this.columns[table].add("delivery_generation");
+      return { toArray: () => [] };
+    }
     if (sql.startsWith("select task_id, attempts from tasks where status='running'")) {
       return { toArray: () => [...this.tasks.values()]
         .filter(task => task.status === "running" && task.lease_until_ms <= args[0])
@@ -275,10 +311,43 @@ class RecoverySQLFake {
       if (changed) Object.assign(task, { status: "queued", claim_id: null, lease_until_ms: null, updated_at_ms: args[0] });
       return { changes: changed ? 1 : 0, toArray: () => [] };
     }
-    if (sql.startsWith("insert into outbox(task_id,attempts,sent_at_ms)")) {
+    if (sql.startsWith("insert into outbox(task_id,attempts,sent_at_ms,delivery_generation)")) {
       const existing = this.outbox.get(args[0]);
-      this.outbox.set(args[0], existing ? { ...existing, sent_at_ms: null } : { attempts: 0, sent_at_ms: null });
+      const generation = args[1];
+      this.outbox.set(args[0], existing
+        ? { ...existing, attempts: 0, sent_at_ms: null, delivery_generation: generation }
+        : { attempts: 0, sent_at_ms: null, delivery_generation: generation });
       return { toArray: () => [] };
+    }
+    if (sql.startsWith("select delivery_generation from outbox where task_id=?")) {
+      const row = this.outbox.get(args[0]);
+      return { toArray: () => row ? [{ delivery_generation: row.delivery_generation }] : [] };
+    }
+    if (sql.startsWith("insert into queue_receipts(task_id,delivery_generation,received_at_ms)")) {
+      const existing = this.receipts.get(args[0]);
+      if (!existing || existing.delivery_generation < args[1]) {
+        this.receipts.set(args[0], { delivery_generation: args[1], received_at_ms: args[2] });
+      }
+      return { toArray: () => [] };
+    }
+    if (sql.startsWith("select t.task_id,t.status,t.attempts,t.fence,t.result_json,t.result_sha256")) {
+      const task = this.tasks.get(args[0]);
+      const outbox = this.outbox.get(args[0]);
+      const receipt = this.receipts.get(args[0]);
+      const freshReceipt = receipt && outbox && receipt.delivery_generation === outbox.delivery_generation ? receipt : null;
+      return { toArray: () => task ? [{
+        task_id: task.task_id, status: task.status, attempts: task.attempts, fence: task.fence,
+        result_json: task.result_json ?? null, result_sha256: task.result_sha256 ?? null,
+        created_at_ms: task.created_at_ms ?? 1, updated_at_ms: task.updated_at_ms ?? 1,
+        queue_delivery_generation: outbox?.delivery_generation ?? null,
+        queue_delivered: freshReceipt ? 1 : 0,
+        queue_received_generation: freshReceipt?.delivery_generation ?? null,
+        queue_received_at_ms: freshReceipt?.received_at_ms ?? null,
+      }] : [] };
+    }
+    if (sql.startsWith("select task_id,delivery_generation from outbox where sent_at_ms is null")) {
+      const entry = [...this.outbox].find(([, item]) => item.sent_at_ms === null);
+      return { toArray: () => entry ? [{ task_id: entry[0], delivery_generation: entry[1].delivery_generation }] : [] };
     }
     if (sql.startsWith("select task_id from outbox where sent_at_ms is null")) {
       const entry = [...this.outbox].find(([, item]) => item.sent_at_ms === null);
@@ -286,12 +355,14 @@ class RecoverySQLFake {
     }
     if (sql.startsWith("update outbox set attempts = attempts + 1, sent_at_ms = ?")) {
       const row = this.outbox.get(args[1]);
-      if (row) Object.assign(row, { attempts: row.attempts + 1, sent_at_ms: args[0] });
+      if (row?.delivery_generation === args[2] && row.sent_at_ms === null) {
+        Object.assign(row, { attempts: row.attempts + 1, sent_at_ms: args[0] });
+      }
       return { toArray: () => [] };
     }
-    if (sql.startsWith("update outbox set attempts = attempts + 1 where task_id = ?")) {
+    if (sql.startsWith("update outbox set attempts = attempts + 1 where task_id = ? and delivery_generation = ?")) {
       const row = this.outbox.get(args[0]);
-      if (row) row.attempts += 1;
+      if (row?.delivery_generation === args[1]) row.attempts += 1;
       return { toArray: () => [] };
     }
     if (sql.startsWith("select min(lease_until_ms) as lease_at from tasks")) {
@@ -324,8 +395,67 @@ test("alarm durably requeues an expired claim and republishes its Queue delivery
   assert.equal(task.status, "queued");
   assert.equal(task.claim_id, null);
   assert.equal(task.lease_until_ms, null);
-  assert.deepEqual(sent, [{ task_id: task.task_id }]);
+  assert.deepEqual(sent, [{ task_id: task.task_id, delivery_generation: 2 }]);
   assert.notEqual(sql.outbox.get(task.task_id).sent_at_ms, null);
+  assert.equal(sql.outbox.get(task.task_id).delivery_generation, 2);
+});
+
+test("expired lease rejects an old Queue generation and exposes only the fresh retry receipt", async () => {
+  const oldReceiptAt = Date.now() - 2_000;
+  const task = { task_id: validTask.task_id, status: "running", attempts: 1, fence: 1,
+    claim_id: "synthetic-expired-claim", lease_until_ms: Date.now() - 1,
+    result_json: null, result_sha256: null };
+  const receipts = new Map([[task.task_id, { delivery_generation: 1, received_at_ms: oldReceiptAt }]]);
+  const outbox = new Map([[task.task_id, { attempts: 1, sent_at_ms: oldReceiptAt, delivery_generation: 1 }]]);
+  const sql = new RecoverySQLFake(new Map([[task.task_id, task]]), outbox, receipts);
+  const sent = [];
+  const state = {
+    storage: {
+      sql,
+      transactionSync(operation) { return operation(); },
+      async setAlarm(when) { this.alarmAt = when; },
+    },
+    blockConcurrencyWhile(operation) { return operation(); },
+  };
+  const coordinator = new Coordinator(state, { TASK_QUEUE: { async send(message) { sent.push(message); } } });
+
+  await coordinator.alarm();
+
+  assert.equal(task.status, "queued");
+  assert.equal(task.result_json, null, "recovery must not complete the task");
+  assert.deepEqual(sent, [{ task_id: task.task_id, delivery_generation: 2 }]);
+  assert.equal(outbox.get(task.task_id).delivery_generation, 2, "retry must advance the delivery generation");
+  assert.notEqual(outbox.get(task.task_id).sent_at_ms, null);
+
+  const beforeReceipt = await coordinator.status(new URL(`https://coordinator.internal/status?task_id=${task.task_id}`));
+  const pendingStatus = await beforeReceipt.json();
+  assert.equal(pendingStatus.queue_delivered, 0);
+  assert.equal(pendingStatus.queue_delivery_generation, 2);
+  assert.equal(pendingStatus.queue_received_generation, null);
+  assert.equal(pendingStatus.queue_received_at_ms, null);
+
+  const staleReceipt = await coordinator.queueReceived(new Request("https://coordinator.internal/queue-received", {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ task_id: task.task_id, delivery_generation: 1 }),
+  }));
+  assert.equal(staleReceipt.status, 200);
+  assert.deepEqual(await staleReceipt.json(), { stale_delivery: true });
+  assert.equal(receipts.get(task.task_id).delivery_generation, 1, "stale delivery must not replace receipt generation");
+
+  const receipt = await coordinator.queueReceived(new Request("https://coordinator.internal/queue-received", {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ task_id: task.task_id, delivery_generation: 2 }),
+  }));
+  assert.equal(receipt.status, 200);
+
+  const afterReceipt = await coordinator.status(new URL(`https://coordinator.internal/status?task_id=${task.task_id}`));
+  const deliveredStatus = await afterReceipt.json();
+  assert.equal(deliveredStatus.queue_delivered, 1);
+  assert.equal(deliveredStatus.queue_delivery_generation, 2);
+  assert.equal(deliveredStatus.queue_received_generation, 2);
+  assert.ok(deliveredStatus.queue_received_at_ms > oldReceiptAt, "retry must have a fresh receipt timestamp");
+  assert.equal(deliveredStatus.status, "queued");
+  assert.equal(deliveredStatus.result, null);
 });
 
 test("alarm marks an expired claim dead at the configured attempt limit", async () => {

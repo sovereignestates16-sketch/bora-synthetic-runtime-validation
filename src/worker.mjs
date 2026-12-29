@@ -159,14 +159,15 @@ export default {
   async queue(batch, env) {
     for (const message of batch.messages) {
       const id = message.body?.task_id;
-      if (!taskId(id)) {
+      const generation = message.body?.delivery_generation;
+      if (!taskId(id) || !Number.isSafeInteger(generation) || generation < 1) {
         message.retry({ delaySeconds: 1 });
         continue;
       }
       const response = await coordinatorStub(env).fetch(new Request("https://coordinator.internal/queue-received", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ task_id: id }),
+        body: JSON.stringify({ task_id: id, delivery_generation: generation }),
       }));
       if (response.ok) message.ack();
       else message.retry({ delaySeconds: 1 });
@@ -197,12 +198,22 @@ export class Coordinator {
       this.sql.exec(`CREATE TABLE IF NOT EXISTS outbox (
         task_id TEXT PRIMARY KEY,
         attempts INTEGER NOT NULL DEFAULT 0,
-        sent_at_ms INTEGER
+        sent_at_ms INTEGER,
+        delivery_generation INTEGER NOT NULL DEFAULT 1
       )`);
       this.sql.exec(`CREATE TABLE IF NOT EXISTS queue_receipts (
         task_id TEXT PRIMARY KEY,
-        received_at_ms INTEGER NOT NULL
+        received_at_ms INTEGER NOT NULL,
+        delivery_generation INTEGER NOT NULL DEFAULT 1
       )`);
+      // Existing SQLite-backed Durable Objects receive a backward-compatible
+      // additive schema upgrade. No class or namespace migration is involved.
+      for (const table of ["outbox", "queue_receipts"]) {
+        const columns = this.sql.exec(`PRAGMA table_info(${table})`).toArray();
+        if (!columns.some(column => column.name === "delivery_generation")) {
+          this.sql.exec(`ALTER TABLE ${table} ADD COLUMN delivery_generation INTEGER NOT NULL DEFAULT 1`);
+        }
+      }
     });
   }
 
@@ -228,13 +239,15 @@ export class Coordinator {
     const now = Date.now();
     try {
       const outcome = this.ctx.storage.transactionSync(() => {
-        const existing = this.sql.exec("SELECT payload_sha256, status FROM tasks WHERE task_id = ?", body.task_id).toArray()[0];
+        const existing = this.sql.exec("SELECT payload_sha256, status, fence FROM tasks WHERE task_id = ?", body.task_id).toArray()[0];
         if (existing) {
           if (existing.payload_sha256 !== payloadHash) return { conflict: true };
-          let outbox = this.sql.exec("SELECT sent_at_ms FROM outbox WHERE task_id = ?", body.task_id).toArray()[0];
+          let outbox = this.sql.exec("SELECT sent_at_ms,delivery_generation FROM outbox WHERE task_id = ?", body.task_id).toArray()[0];
           if (!outbox && existing.status === "queued") {
-            this.sql.exec("INSERT INTO outbox(task_id, attempts, sent_at_ms) VALUES (?, 0, NULL)", body.task_id);
-            outbox = { sent_at_ms: null };
+            const generation = Math.max(1, existing.fence + 1);
+            this.sql.exec("INSERT INTO outbox(task_id, attempts, sent_at_ms, delivery_generation) VALUES (?, 0, NULL, ?)",
+              body.task_id, generation);
+            outbox = { sent_at_ms: null, delivery_generation: generation };
           }
           return { duplicate: true, status: existing.status,
             pending_delivery: existing.status === "queued" && (!outbox || outbox.sent_at_ms === null) };
@@ -242,7 +255,7 @@ export class Coordinator {
         this.sql.exec(`INSERT INTO tasks
           (task_id,payload_json,payload_sha256,status,attempts,fence,created_at_ms,updated_at_ms)
           VALUES (?, ?, ?, 'queued', 0, 0, ?, ?)`, body.task_id, payloadJson, payloadHash, now, now);
-        this.sql.exec("INSERT INTO outbox(task_id, attempts, sent_at_ms) VALUES (?, 0, NULL)", body.task_id);
+        this.sql.exec("INSERT INTO outbox(task_id, attempts, sent_at_ms, delivery_generation) VALUES (?, 0, NULL, 1)", body.task_id);
         return { created: true, pending_delivery: true };
       });
       if (outcome.conflict) return json({ error: "idempotency_conflict" }, 409);
@@ -275,27 +288,31 @@ export class Coordinator {
           this.sql.exec(`UPDATE tasks SET status='queued',claim_id=NULL,lease_until_ms=NULL,
             updated_at_ms=? WHERE task_id=? AND status='running' AND lease_until_ms<=?`,
           now, task.task_id, now);
-          // Restore a durable Queue delivery for each expired claim. The DO remains
-          // authoritative; Queue delivery is retried until the outbox send succeeds.
-          this.sql.exec(`INSERT INTO outbox(task_id,attempts,sent_at_ms) VALUES (?,0,NULL)
-            ON CONFLICT(task_id) DO UPDATE SET sent_at_ms=NULL`, task.task_id);
+          // Advance the durable delivery generation atomically with requeue.
+          // Delayed/duplicate Queue messages from older generations are rejected.
+          const generation = task.attempts + 1;
+          this.sql.exec(`INSERT INTO outbox(task_id,attempts,sent_at_ms,delivery_generation) VALUES (?,0,NULL,?)
+            ON CONFLICT(task_id) DO UPDATE SET attempts=0,sent_at_ms=NULL,
+              delivery_generation=excluded.delivery_generation`, task.task_id, generation);
         }
       });
     }
-    const row = this.sql.exec("SELECT task_id FROM outbox WHERE sent_at_ms IS NULL ORDER BY rowid LIMIT 1").toArray()[0];
+    const row = this.sql.exec("SELECT task_id,delivery_generation FROM outbox WHERE sent_at_ms IS NULL ORDER BY rowid LIMIT 1").toArray()[0];
     if (!row) {
       await this.scheduleNextAlarm();
       return;
     }
     try {
-      await this.env.TASK_QUEUE.send({ task_id: row.task_id });
+      await this.env.TASK_QUEUE.send({ task_id: row.task_id, delivery_generation: row.delivery_generation });
       const now = Date.now();
       this.ctx.storage.transactionSync(() => {
-        this.sql.exec("UPDATE outbox SET attempts = attempts + 1, sent_at_ms = ? WHERE task_id = ? AND sent_at_ms IS NULL", now, row.task_id);
+        this.sql.exec("UPDATE outbox SET attempts = attempts + 1, sent_at_ms = ? WHERE task_id = ? AND delivery_generation = ? AND sent_at_ms IS NULL",
+          now, row.task_id, row.delivery_generation);
       });
     } catch {
       this.ctx.storage.transactionSync(() => {
-        this.sql.exec("UPDATE outbox SET attempts = attempts + 1 WHERE task_id = ?", row.task_id);
+        this.sql.exec("UPDATE outbox SET attempts = attempts + 1 WHERE task_id = ? AND delivery_generation = ?",
+          row.task_id, row.delivery_generation);
       });
       await this.scheduleNextAlarm(30_000);
       return;
@@ -398,8 +415,12 @@ export class Coordinator {
     if (!taskId(id)) return json({ error: "invalid_task_id" }, 400);
     try {
       const row = this.sql.exec(`SELECT t.task_id,t.status,t.attempts,t.fence,t.result_json,t.result_sha256,
-        t.created_at_ms,t.updated_at_ms,EXISTS(SELECT 1 FROM queue_receipts q WHERE q.task_id=t.task_id) AS queue_delivered
-        FROM tasks t WHERE t.task_id=?`, id).toArray()[0];
+        t.created_at_ms,t.updated_at_ms,o.delivery_generation AS queue_delivery_generation,
+        CASE WHEN q.received_at_ms IS NULL THEN 0 ELSE 1 END AS queue_delivered,
+        q.delivery_generation AS queue_received_generation,q.received_at_ms AS queue_received_at_ms
+        FROM tasks t LEFT JOIN outbox o ON o.task_id=t.task_id
+        LEFT JOIN queue_receipts q ON q.task_id=t.task_id AND q.delivery_generation=o.delivery_generation
+        WHERE t.task_id=?`, id).toArray()[0];
       if (!row) return json({ error: "task_not_found" }, 404);
       return json({ ...row, result: row.result_json ? JSON.parse(row.result_json) : null });
     } catch {
@@ -412,15 +433,23 @@ export class Coordinator {
     try { body = await readJson(request); } catch {
       return json({ error: "invalid_json" }, 400);
     }
-    if (!taskId(body.task_id)) return json({ error: "invalid_task_id" }, 400);
+    if (!taskId(body.task_id) || !Number.isSafeInteger(body.delivery_generation) || body.delivery_generation < 1) {
+      return json({ error: "invalid_queue_delivery" }, 400);
+    }
     try {
       const outcome = this.ctx.storage.transactionSync(() => {
-        const task = this.sql.exec("SELECT task_id FROM tasks WHERE task_id=?", body.task_id).toArray()[0];
-        if (!task) return { missing: true };
-        this.sql.exec("INSERT OR IGNORE INTO queue_receipts(task_id,received_at_ms) VALUES (?,?)", body.task_id, Date.now());
+        const outbox = this.sql.exec("SELECT delivery_generation FROM outbox WHERE task_id=?", body.task_id).toArray()[0];
+        if (!outbox) return { missing: true };
+        if (outbox.delivery_generation !== body.delivery_generation) return { stale_delivery: true };
+        this.sql.exec(`INSERT INTO queue_receipts(task_id,delivery_generation,received_at_ms) VALUES (?,?,?)
+          ON CONFLICT(task_id) DO UPDATE SET delivery_generation=excluded.delivery_generation,
+            received_at_ms=excluded.received_at_ms
+          WHERE queue_receipts.delivery_generation < excluded.delivery_generation`,
+        body.task_id, body.delivery_generation, Date.now());
         return { received: true };
       });
       if (outcome.missing) return json({ error: "task_not_found" }, 404);
+      if (outcome.stale_delivery) return json({ stale_delivery: true }, 200);
       return json(outcome, 200);
     } catch {
       return json({ error: "queue_receipt_failed" }, 503);
