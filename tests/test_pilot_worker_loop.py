@@ -54,6 +54,26 @@ class PilotWorkerLoopTests(unittest.TestCase):
             )
         self.assertEqual(paths, ["/worker/claim-next"])
 
+    def test_loop_stops_after_unverified_completion_receipt(self):
+        paths = []
+
+        def request(_base, path, _token, _method="GET", _body=None):
+            paths.append(path)
+            if path == "/worker/claim-next":
+                return 200, {"claimed": True, "task_id": "synthetic-next-1", "claim_id": "0123456789abcdef",
+                             "payload": {"operation": "sum", "values": [2, 3]}}
+            if path == "/worker/complete":
+                return 503, {"error": "completion_failed"}
+            self.fail(f"unexpected request path {path}")
+
+        with self.assertRaises(SystemExit):
+            pilot_worker_loop.run_worker(
+                "https://bora-synthetic-cloud-pilot.exampleacct.workers.dev", "worker-test-token",
+                max_seconds=5, max_tasks=2, request=request, sleep=lambda _seconds: None,
+                monotonic=lambda: 0,
+            )
+        self.assertEqual(paths, ["/worker/claim-next", "/worker/complete"])
+
     def test_origin_and_worker_bounds_fail_closed(self):
         with self.assertRaises(SystemExit):
             pilot_worker_loop._origin("https://example.invalid")

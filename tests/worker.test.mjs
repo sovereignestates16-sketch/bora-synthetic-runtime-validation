@@ -486,6 +486,28 @@ test("claim-next requires the receipt for the current Queue generation", async (
   assert.equal(storage.alarmAt, claim.lease_until_ms);
 });
 
+test("targeted claim-next does not steal an older unrelated synthetic task", async () => {
+  const first = { task_id: "synthetic-first", payload_json: JSON.stringify(validTask.payload),
+    status: "queued", attempts: 0, fence: 0, claim_id: null, lease_until_ms: null,
+    created_at_ms: 1, updated_at_ms: 1 };
+  const requested = { task_id: "synthetic-requested", payload_json: JSON.stringify(validTask.payload),
+    status: "queued", attempts: 0, fence: 0, claim_id: null, lease_until_ms: null,
+    created_at_ms: 2, updated_at_ms: 2 };
+  const tasks = new Map([[first.task_id, first], [requested.task_id, requested]]);
+  const outbox = new Map([first, requested].map(task => [task.task_id, { attempts: 1, sent_at_ms: 1, delivery_generation: 1 }]));
+  const receipts = new Map([first, requested].map(task => [task.task_id, { delivery_generation: 1, received_at_ms: 1 }]));
+  const { coordinator } = coordinatorClaimNext(tasks, outbox, receipts);
+
+  const response = await coordinator.claimNext(coordinatorClaimNextRequest(requested.task_id));
+  const body = await response.json();
+
+  assert.equal(body.claimed, true);
+  assert.equal(body.task_id, requested.task_id);
+  assert.equal(first.status, "queued");
+  assert.equal(first.attempts, 0);
+  assert.equal(requested.status, "running");
+});
+
 test("concurrent claim-next requests return a queued task at most once", async () => {
   const task = { task_id: validTask.task_id, payload_json: JSON.stringify(validTask.payload),
     status: "queued", attempts: 0, fence: 0, claim_id: null, lease_until_ms: null,
