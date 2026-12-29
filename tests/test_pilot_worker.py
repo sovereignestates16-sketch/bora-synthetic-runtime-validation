@@ -8,6 +8,7 @@ import unittest
 from io import BytesIO
 from pathlib import Path
 from urllib.error import HTTPError
+from unittest.mock import Mock
 from unittest.mock import patch
 
 ROOT = os.path.dirname(os.path.dirname(__file__))
@@ -16,6 +17,29 @@ from scripts import pilot_worker
 
 
 class PilotWorkerTests(unittest.TestCase):
+    def test_requests_use_descriptive_application_user_agent(self):
+        response = Mock()
+        response.__enter__ = Mock(return_value=response)
+        response.__exit__ = Mock(return_value=False)
+        response.status = 200
+        response.read.return_value = b'{"ok":true}'
+        captured = []
+
+        def capture(request, timeout):
+            captured.append(request)
+            return response
+
+        with patch.object(pilot_worker, "urlopen", side_effect=capture):
+            status, payload = pilot_worker.request_json(
+                "https://example.invalid", "/pilot/tasks", "test-token",
+            )
+
+        self.assertEqual(status, 200)
+        self.assertEqual(payload, {"ok": True})
+        self.assertEqual(captured[0].get_header("User-agent"), pilot_worker.USER_AGENT)
+        self.assertTrue(captured[0].get_header("User-agent").startswith("BoraSyntheticPilot/1.0 "))
+        self.assertNotIn("Mozilla/", captured[0].get_header("User-agent"))
+
     def test_http_error_logs_only_allowlisted_bounded_metadata(self):
         secret = "publisher-secret-for-redaction-test"
         headers = {

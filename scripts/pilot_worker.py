@@ -10,6 +10,12 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
 from urllib.request import Request, urlopen
 
+USER_AGENT = (
+    "BoraSyntheticPilot/1.0 "
+    "(+https://github.com/sovereignestates16-sketch/"
+    "bora-synthetic-runtime-validation)"
+)
+
 
 def _safe_http_error_detail(error, redactions=()):
     """Return bounded response metadata without logging response/request secrets."""
@@ -59,6 +65,7 @@ def request_json(base_url, path, token, method="GET", body=None):
         headers={
             "Authorization": "Bearer " + token,
             "Accept": "application/json",
+            "User-Agent": USER_AGENT,
             **({"Content-Type": "application/json"} if data is not None else {}),
         },
     )
