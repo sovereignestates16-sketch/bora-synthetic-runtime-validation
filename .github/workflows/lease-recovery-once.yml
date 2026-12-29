@@ -32,14 +32,13 @@ jobs:
           python-version: 3.12.10
 
       - name: Run the one-shot synthetic lease recovery probe
-        run: python scripts/lease_recovery_verify.py --live
+        # Fixed task ID makes any post-submit duplicate dispatch fail closed before reseeding.
+        run: python scripts/lease_recovery_verify.py --live --run-id 2026122901
         env:
           CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
           # Required for the script's exact active-version preflight; APR-0341 is a hard prerequisite.
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           EXPECTED_WORKER_VERSION: ${{ inputs.expected_worker_version }}
-          # Fixed task identity makes any post-submit duplicate dispatch fail closed before reseeding.
-          GITHUB_RUN_ID: "2026122901"
           PILOT_BASE_URL: ${{ vars.PILOT_BASE_URL }}
           PILOT_PUBLISHER_TOKEN: ${{ secrets.PILOT_PUBLISHER_TOKEN }}
           PILOT_WORKER_TOKEN: ${{ secrets.PILOT_WORKER_TOKEN }}
