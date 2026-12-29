@@ -255,8 +255,38 @@ export class Coordinator {
 
   async alarm() {
     await this.ready;
+    const now = Date.now();
+    const expired = this.sql.exec(
+      "SELECT task_id, attempts FROM tasks WHERE status='running' AND lease_until_ms<=? ORDER BY lease_until_ms,task_id",
+      now,
+    ).toArray();
+    if (expired.length) {
+      this.ctx.storage.transactionSync(() => {
+        for (const task of expired) {
+          const current = this.sql.exec(
+            "SELECT status,attempts,lease_until_ms FROM tasks WHERE task_id=?", task.task_id,
+          ).toArray()[0];
+          if (!current || current.status !== "running" || current.lease_until_ms > now) continue;
+          if (current.attempts >= MAX_ATTEMPTS) {
+            this.sql.exec(`UPDATE tasks SET status='dead',claim_id=NULL,lease_until_ms=NULL,updated_at_ms=?
+              WHERE task_id=? AND status='running' AND lease_until_ms<=?`, now, task.task_id, now);
+            continue;
+          }
+          this.sql.exec(`UPDATE tasks SET status='queued',claim_id=NULL,lease_until_ms=NULL,
+            updated_at_ms=? WHERE task_id=? AND status='running' AND lease_until_ms<=?`,
+          now, task.task_id, now);
+          // Restore a durable Queue delivery for each expired claim. The DO remains
+          // authoritative; Queue delivery is retried until the outbox send succeeds.
+          this.sql.exec(`INSERT INTO outbox(task_id,attempts,sent_at_ms) VALUES (?,0,NULL)
+            ON CONFLICT(task_id) DO UPDATE SET sent_at_ms=NULL`, task.task_id);
+        }
+      });
+    }
     const row = this.sql.exec("SELECT task_id FROM outbox WHERE sent_at_ms IS NULL ORDER BY rowid LIMIT 1").toArray()[0];
-    if (!row) return;
+    if (!row) {
+      await this.scheduleNextAlarm();
+      return;
+    }
     try {
       await this.env.TASK_QUEUE.send({ task_id: row.task_id });
       const now = Date.now();
@@ -267,11 +297,23 @@ export class Coordinator {
       this.ctx.storage.transactionSync(() => {
         this.sql.exec("UPDATE outbox SET attempts = attempts + 1 WHERE task_id = ?", row.task_id);
       });
-      await this.ctx.storage.setAlarm(Date.now() + 30_000);
+      await this.scheduleNextAlarm(30_000);
       return;
     }
-    const next = this.sql.exec("SELECT task_id FROM outbox WHERE sent_at_ms IS NULL LIMIT 1").toArray()[0];
-    if (next) await this.ctx.storage.setAlarm(Date.now() + 10);
+    await this.scheduleNextAlarm();
+  }
+
+  async scheduleNextAlarm(outboxDelayMs = 10) {
+    const now = Date.now();
+    const pending = this.sql.exec("SELECT task_id FROM outbox WHERE sent_at_ms IS NULL LIMIT 1").toArray()[0];
+    const nextLease = this.sql.exec(
+      "SELECT MIN(lease_until_ms) AS lease_at FROM tasks WHERE status='running' AND lease_until_ms IS NOT NULL",
+    ).toArray()[0]?.lease_at;
+    if (pending) {
+      await this.ctx.storage.setAlarm(now + outboxDelayMs);
+      return;
+    }
+    if (Number.isSafeInteger(nextLease)) await this.ctx.storage.setAlarm(Math.max(now + 1, nextLease));
   }
 
   async claim(request) {
@@ -303,6 +345,7 @@ export class Coordinator {
       if (outcome.missing) return json({ error: "task_not_found" }, 404);
       if (outcome.busy) return json({ error: "claim_busy", retry_after_ms: outcome.retry_after_ms }, 409);
       if (outcome.dead) return json({ error: "retry_limit" }, 410);
+      if (outcome.claimed) await this.scheduleNextAlarm();
       return json(outcome, outcome.completed ? 200 : 200);
     } catch {
       return json({ error: "claim_failed" }, 503);

@@ -242,3 +242,106 @@ test("duplicate seed re-arms an outbox left unscheduled by alarm failure", async
   assert.equal(state.storage.alarmCalls, 2);
   assert.equal(state.storage.sql.outbox.get(validTask.task_id).sent_at_ms, null);
 });
+
+class RecoverySQLFake {
+  constructor(tasks, outbox = new Map()) {
+    this.tasks = tasks;
+    this.outbox = outbox;
+  }
+
+  exec(statement, ...args) {
+    const sql = statement.replace(/\s+/g, " ").trim().toLowerCase();
+    if (sql.startsWith("create table if not exists")) return { toArray: () => [] };
+    if (sql.startsWith("select task_id, attempts from tasks where status='running'")) {
+      return { toArray: () => [...this.tasks.values()]
+        .filter(task => task.status === "running" && task.lease_until_ms <= args[0])
+        .map(task => ({ task_id: task.task_id, attempts: task.attempts })) };
+    }
+    if (sql.startsWith("select status,attempts,lease_until_ms from tasks where task_id=?")) {
+      const task = this.tasks.get(args[0]);
+      return { toArray: () => task ? [{ status: task.status, attempts: task.attempts,
+        lease_until_ms: task.lease_until_ms }] : [] };
+    }
+    if (sql.startsWith("update tasks set status='dead'")) {
+      const task = this.tasks.get(args[1]);
+      if (task?.status === "running" && task.lease_until_ms <= args[2]) {
+        Object.assign(task, { status: "dead", claim_id: null, lease_until_ms: null, updated_at_ms: args[0] });
+      }
+      return { changes: task?.status === "dead" ? 1 : 0, toArray: () => [] };
+    }
+    if (sql.startsWith("update tasks set status='queued'")) {
+      const task = this.tasks.get(args[1]);
+      const changed = task?.status === "running" && task.lease_until_ms <= args[2];
+      if (changed) Object.assign(task, { status: "queued", claim_id: null, lease_until_ms: null, updated_at_ms: args[0] });
+      return { changes: changed ? 1 : 0, toArray: () => [] };
+    }
+    if (sql.startsWith("insert into outbox(task_id,attempts,sent_at_ms)")) {
+      const existing = this.outbox.get(args[0]);
+      this.outbox.set(args[0], existing ? { ...existing, sent_at_ms: null } : { attempts: 0, sent_at_ms: null });
+      return { toArray: () => [] };
+    }
+    if (sql.startsWith("select task_id from outbox where sent_at_ms is null")) {
+      const entry = [...this.outbox].find(([, item]) => item.sent_at_ms === null);
+      return { toArray: () => entry ? [{ task_id: entry[0] }] : [] };
+    }
+    if (sql.startsWith("update outbox set attempts = attempts + 1, sent_at_ms = ?")) {
+      const row = this.outbox.get(args[1]);
+      if (row) Object.assign(row, { attempts: row.attempts + 1, sent_at_ms: args[0] });
+      return { toArray: () => [] };
+    }
+    if (sql.startsWith("update outbox set attempts = attempts + 1 where task_id = ?")) {
+      const row = this.outbox.get(args[0]);
+      if (row) row.attempts += 1;
+      return { toArray: () => [] };
+    }
+    if (sql.startsWith("select min(lease_until_ms) as lease_at from tasks")) {
+      const leases = [...this.tasks.values()]
+        .filter(task => task.status === "running" && task.lease_until_ms !== null)
+        .map(task => task.lease_until_ms);
+      return { toArray: () => [{ lease_at: leases.length ? Math.min(...leases) : null }] };
+    }
+    throw new Error(`unsupported recovery fake SQL: ${statement}`);
+  }
+}
+
+test("alarm durably requeues an expired claim and republishes its Queue delivery", async () => {
+  const task = { task_id: validTask.task_id, status: "running", attempts: 1,
+    claim_id: "synthetic-expired-claim", lease_until_ms: Date.now() - 1 };
+  const sql = new RecoverySQLFake(new Map([[task.task_id, task]]));
+  const sent = [];
+  const state = {
+    storage: {
+      sql,
+      transactionSync(operation) { return operation(); },
+      async setAlarm(when) { this.alarmAt = when; },
+    },
+    blockConcurrencyWhile(operation) { return operation(); },
+  };
+  const coordinator = new Coordinator(state, { TASK_QUEUE: { async send(message) { sent.push(message); } } });
+
+  await coordinator.alarm();
+
+  assert.equal(task.status, "queued");
+  assert.equal(task.claim_id, null);
+  assert.equal(task.lease_until_ms, null);
+  assert.deepEqual(sent, [{ task_id: task.task_id }]);
+  assert.notEqual(sql.outbox.get(task.task_id).sent_at_ms, null);
+});
+
+test("alarm marks an expired claim dead at the configured attempt limit", async () => {
+  const task = { task_id: validTask.task_id, status: "running", attempts: 3,
+    claim_id: "synthetic-expired-claim", lease_until_ms: Date.now() - 1 };
+  const sql = new RecoverySQLFake(new Map([[task.task_id, task]]));
+  const state = {
+    storage: { sql, transactionSync(operation) { return operation(); }, async setAlarm() {} },
+    blockConcurrencyWhile(operation) { return operation(); },
+  };
+  const coordinator = new Coordinator(state, { TASK_QUEUE: { async send() { assert.fail("dead work must not be republished"); } } });
+
+  await coordinator.alarm();
+
+  assert.equal(task.status, "dead");
+  assert.equal(task.claim_id, null);
+  assert.equal(task.lease_until_ms, null);
+  assert.equal(sql.outbox.has(task.task_id), false);
+});
