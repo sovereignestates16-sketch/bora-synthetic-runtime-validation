@@ -133,8 +133,9 @@ class PilotWorkerTests(unittest.TestCase):
                 if not any(c[1] == "/worker/complete" for c in calls):
                     return 200, {"queue_delivered": True}
                 return 200, {"status": "completed", "result": result, "result_sha256": digest}
-            if path == "/worker/claim":
-                return 200, {"claimed": True, "claim_id": "0123456789abcdef", "payload": {"operation": "sum", "values": [2, 3]}}
+            if path == "/worker/claim-next?task_id=synthetic-pilot-123":
+                return 200, {"claimed": True, "task_id": "synthetic-pilot-123",
+                             "claim_id": "0123456789abcdef", "payload": {"operation": "sum", "values": [2, 3]}}
             if path == "/worker/complete":
                 self.assertEqual(body["result"], result)
                 return 200, {"completed": True, "result_sha256": digest}

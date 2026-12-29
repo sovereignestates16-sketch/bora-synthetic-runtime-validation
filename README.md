@@ -2,7 +2,7 @@
 
 This repository contains only a small synthetic Worker and tests. It has no production imports, customer or deal records, Cloudflare account identifiers, real credentials, or deployment workflow. The Wrangler config contains two fixed, clearly synthetic bearer-token fixtures used only to exercise local authentication.
 
-The manual GitHub Actions job creates an npm lockfile from the exact Wrangler version in `package.json`, installs from that lockfile, then runs the Worker tests and a local `wrangler dev --local` integration test. The integration test waits for the Queue consumer to persist delivery in the local SQLite-backed Durable Object before it claims and completes the task. The lockfile is generated and consumed within that single validation job. The job has no Cloudflare credentials and does not create or deploy remote resources.
+The manual GitHub Actions job installs the pinned dependencies from `package-lock.json`, then runs the Worker tests and a local `wrangler dev --local` integration test. The integration test waits for the Queue consumer to persist delivery in the local SQLite-backed Durable Object before it claims and completes the task. The job has no Cloudflare credentials and does not create or deploy remote resources.
 
 ## Local commands
 
@@ -16,4 +16,12 @@ npm test
 
 `npm test` runs the Worker API unit tests and the local Durable Object/Queue binding rehearsal. The runtime test starts Wrangler in local mode, sends one synthetic task through local HTTP, verifies claim and completion in SQLite-backed Durable Object storage, then terminates the local process.
 
-The GitHub workflow is manual only. Its token permission is read-only repository contents. It does not read secrets, upload artifacts, use environments, run on a schedule, or call deployment commands.
+The GitHub workflows are manual only. Their token permission is read-only repository contents. They do not read secrets, upload artifacts, use environments, run on a schedule, or call deployment commands.
+
+## Remote worker polling contract
+
+The claim-next API is `POST /worker/claim-next`, authenticated with the existing worker-scoped bearer token. It returns the oldest queued synthetic task only after that task has a durable Queue receipt, or `{ "empty": true }`. The Durable Object assigns the existing fenced lease transactionally and schedules an alarm for lease recovery. A task-specific `task_id` query may be supplied by the one-task rehearsal; a continuous poller can omit it.
+
+`scripts/pilot_worker_loop.py` is a bounded synthetic worker cycle: at most 10 tasks and 240 seconds, polling every 2 seconds while idle. It uses only the worker token, accepts only the synthetic sum schema, verifies each durable completion receipt and prints aggregate counts only. It has no provider, business-data, process-supervision or secret-management adapter. It is not connected to a workflow or cloud host.
+
+Lease recovery clears the previous attempt's Queue receipt transactionally with requeueing. The polling worker cannot claim the retry until a fresh delivery is durably received. This endpoint and loop are a tested adapter contract, not persistent hosting or guaranteed automatic wakeup.

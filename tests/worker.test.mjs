@@ -104,6 +104,31 @@ test("worker claim requires its separate token and validates task ID", async () 
   assert.equal(state.calls.length, 0);
 });
 
+test("worker claim-next requires the worker token and validates an optional synthetic task ID", async () => {
+  const state = environment();
+  const unauthorized = await worker.fetch(request("/worker/claim-next"), state.env);
+  assert.equal(unauthorized.status, 401);
+  assert.equal(state.calls.length, 0);
+
+  const authorized = await worker.fetch(request("/worker/claim-next", { token: workerToken }), state.env);
+  assert.equal(authorized.status, 200);
+  assert.equal(state.calls.length, 1);
+  assert.equal(state.calls[0].url.pathname, "/claim-next");
+  assert.equal(state.calls[0].request.method, "POST");
+  assert.equal(new URL(state.calls[0].request.url).searchParams.has("task_id"), false);
+
+  const targeted = await worker.fetch(request(`/worker/claim-next?task_id=${validTask.task_id}`, {
+    token: workerToken,
+  }), state.env);
+  assert.equal(targeted.status, 200);
+  assert.equal(new URL(state.calls[1].request.url).searchParams.get("task_id"), validTask.task_id);
+  const invalid = await worker.fetch(request("/worker/claim-next?task_id=../production", {
+    token: workerToken,
+  }), state.env);
+  assert.equal(invalid.status, 400);
+  assert.equal(state.calls.length, 2);
+});
+
 test("worker claim rejects non-synthetic task IDs", async () => {
   const state = environment();
   const response = await worker.fetch(request("/worker/claim", {
@@ -303,6 +328,19 @@ class RecoverySQLFake {
           ? [{ task_id: taskId, fence: task.fence }] : [];
       }) };
     }
+    if (sql.startsWith("select t.* from tasks t join queue_receipts q") &&
+        sql.includes("join outbox o") && sql.includes("delivery_generation=q.delivery_generation")) {
+      const selected = [...this.tasks.values()]
+        .filter(task => {
+          const outbox = this.outbox.get(task.task_id);
+          const receipt = this.receipts.get(task.task_id);
+          return task.status === "queued" && outbox && receipt &&
+            outbox.delivery_generation === receipt.delivery_generation &&
+            (!sql.includes("and t.task_id=?") || task.task_id === args[0]);
+        })
+        .sort((a, b) => (a.created_at_ms ?? 0) - (b.created_at_ms ?? 0) || a.task_id.localeCompare(b.task_id));
+      return { toArray: () => selected.length ? [{ ...selected[0] }] : [] };
+    }
     if (sql.startsWith("update outbox set attempts=0,sent_at_ms=null,delivery_generation=?")) {
       const row = this.outbox.get(args[1]);
       if (row && row.delivery_generation <= args[2]) {
@@ -317,7 +355,9 @@ class RecoverySQLFake {
     }
     if (sql.startsWith("update tasks set status='dead'")) {
       const task = this.tasks.get(args[1]);
-      if (task?.status === "running" && task.lease_until_ms <= args[2]) {
+      if (task?.status === "queued") {
+        Object.assign(task, { status: "dead", claim_id: null, lease_until_ms: null, updated_at_ms: args[0] });
+      } else if (task?.status === "running" && task.lease_until_ms <= args[2]) {
         Object.assign(task, { status: "dead", claim_id: null, lease_until_ms: null, updated_at_ms: args[0] });
       }
       return { changes: task?.status === "dead" ? 1 : 0, toArray: () => [] };
@@ -327,6 +367,14 @@ class RecoverySQLFake {
       const changed = task?.status === "running" && task.lease_until_ms <= args[2];
       if (changed) Object.assign(task, { status: "queued", claim_id: null, lease_until_ms: null, updated_at_ms: args[0] });
       return { changes: changed ? 1 : 0, toArray: () => [] };
+    }
+    if (sql.startsWith("update tasks set status='running',attempts=attempts+1,fence=?,claim_id=?")) {
+      const task = this.tasks.get(args[4]);
+      if (task?.status === "queued") Object.assign(task, {
+        status: "running", attempts: task.attempts + 1, fence: args[0], claim_id: args[1],
+        lease_until_ms: args[2], updated_at_ms: args[3],
+      });
+      return { toArray: () => [] };
     }
     if (sql.startsWith("delete from queue_receipts where task_id=? and delivery_generation < ?")) {
       const receipt = this.receipts.get(args[0]);
@@ -396,6 +444,65 @@ class RecoverySQLFake {
     throw new Error(`unsupported recovery fake SQL: ${statement}`);
   }
 }
+
+function coordinatorClaimNextRequest(taskId) {
+  const url = new URL("https://coordinator.internal/claim-next");
+  if (taskId !== undefined) url.searchParams.set("task_id", taskId);
+  return new Request(url, { method: "POST" });
+}
+
+function coordinatorClaimNext(tasks, outbox, receipts) {
+  const sql = new RecoverySQLFake(tasks, outbox, receipts);
+  const state = {
+    storage: {
+      sql,
+      transactionSync(operation) { return operation(); },
+      async setAlarm(when) { this.alarmAt = when; },
+    },
+    blockConcurrencyWhile(operation) { return operation(); },
+  };
+  return { coordinator: new Coordinator(state, {}), storage: state.storage };
+}
+
+test("claim-next requires the receipt for the current Queue generation", async () => {
+  const task = { task_id: validTask.task_id, payload_json: JSON.stringify(validTask.payload),
+    status: "queued", attempts: 1, fence: 1, claim_id: null, lease_until_ms: null,
+    created_at_ms: 1, updated_at_ms: 1 };
+  const outbox = new Map([[task.task_id, { attempts: 0, sent_at_ms: 1, delivery_generation: 2 }]]);
+  const receipts = new Map([[task.task_id, { delivery_generation: 1, received_at_ms: 1 }]]);
+  const { coordinator, storage } = coordinatorClaimNext(new Map([[task.task_id, task]]), outbox, receipts);
+
+  const stale = await coordinator.claimNext(coordinatorClaimNextRequest());
+  assert.deepEqual(await stale.json(), { empty: true });
+  assert.equal(task.status, "queued");
+
+  receipts.set(task.task_id, { delivery_generation: 2, received_at_ms: 2 });
+  const fresh = await coordinator.claimNext(coordinatorClaimNextRequest());
+  const claim = await fresh.json();
+  assert.equal(claim.claimed, true);
+  assert.equal(claim.task_id, task.task_id);
+  assert.equal(claim.fence, 2);
+  assert.deepEqual(claim.payload, validTask.payload);
+  assert.equal(storage.alarmAt, claim.lease_until_ms);
+});
+
+test("concurrent claim-next requests return a queued task at most once", async () => {
+  const task = { task_id: validTask.task_id, payload_json: JSON.stringify(validTask.payload),
+    status: "queued", attempts: 0, fence: 0, claim_id: null, lease_until_ms: null,
+    created_at_ms: 1, updated_at_ms: 1 };
+  const outbox = new Map([[task.task_id, { attempts: 1, sent_at_ms: 1, delivery_generation: 1 }]]);
+  const receipts = new Map([[task.task_id, { delivery_generation: 1, received_at_ms: 1 }]]);
+  const { coordinator } = coordinatorClaimNext(new Map([[task.task_id, task]]), outbox, receipts);
+  const results = await Promise.all([
+    coordinator.claimNext(coordinatorClaimNextRequest()),
+    coordinator.claimNext(coordinatorClaimNextRequest()),
+  ]);
+  const bodies = await Promise.all(results.map(response => response.json()));
+  assert.equal(bodies.filter(body => body.claimed).length, 1);
+  assert.equal(bodies.filter(body => body.empty).length, 1);
+  assert.equal(task.attempts, 1);
+  assert.equal(task.fence, 1);
+});
 
 test("alarm durably requeues an expired claim and republishes its Queue delivery", async () => {
   const task = { task_id: validTask.task_id, status: "running", attempts: 1,

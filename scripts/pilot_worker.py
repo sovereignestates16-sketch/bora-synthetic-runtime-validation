@@ -127,9 +127,10 @@ def main():
         time.sleep(0.25)
 
     status, claim = request_json(
-        base_url, "/worker/claim", worker_token, "POST", {"task_id": task_id},
+        base_url, f"/worker/claim-next?task_id={task_id}", worker_token, "POST",
     )
-    if status != 200 or claim.get("claimed") is not True or claim.get("payload") != payload:
+    if (status != 200 or claim.get("claimed") is not True or claim.get("task_id") != task_id or
+            claim.get("payload") != payload):
         raise SystemExit("synthetic task claim failed")
 
     result = {"value": sum(claim["payload"]["values"]), "worker": "synthetic-python-1"}

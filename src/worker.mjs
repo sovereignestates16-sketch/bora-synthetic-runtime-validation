@@ -129,6 +129,14 @@ export default {
         }), env);
       }
 
+      if (request.method === "POST" && url.pathname === "/worker/claim-next") {
+        const requestedTask = url.searchParams.get("task_id");
+        if (requestedTask !== null && !taskId(requestedTask)) return json({ error: "invalid_task_id" }, 400);
+        const target = new URL("https://coordinator.internal/claim-next");
+        if (requestedTask !== null) target.searchParams.set("task_id", requestedTask);
+        return forwardToCoordinator(new Request(target, { method: "POST" }), env);
+      }
+
       if (request.method === "POST" && url.pathname === "/worker/complete") {
         let body;
         try { body = await readJson(request); } catch (error) {
@@ -240,6 +248,7 @@ export class Coordinator {
     const url = new URL(request.url);
     if (request.method === "POST" && url.pathname === "/seed") return this.seed(request);
     if (request.method === "POST" && url.pathname === "/claim") return this.claim(request);
+    if (request.method === "POST" && url.pathname === "/claim-next") return this.claimNext(request);
     if (request.method === "POST" && url.pathname === "/complete") return this.complete(request);
     if (request.method === "POST" && url.pathname === "/queue-received") return this.queueReceived(request);
     if (request.method === "GET" && url.pathname === "/status") return this.status(url);
@@ -384,6 +393,47 @@ export class Coordinator {
       if (outcome.dead) return json({ error: "retry_limit" }, 410);
       if (outcome.claimed) await this.scheduleNextAlarm();
       return json(outcome, outcome.completed ? 200 : 200);
+    } catch {
+      return json({ error: "claim_failed" }, 503);
+    }
+  }
+
+  async claimNext(request) {
+    await this.ready;
+    const now = Date.now();
+    const requestedTask = new URL(request.url).searchParams.get("task_id");
+    if (requestedTask !== null && !taskId(requestedTask)) return json({ error: "invalid_task_id" }, 400);
+    try {
+      const outcome = this.ctx.storage.transactionSync(() => {
+        // Require the receipt for the current outbox generation. A delayed receipt
+        // from a previous lease attempt must never authorize a new claim.
+        const row = (requestedTask === null
+          ? this.sql.exec(`SELECT t.* FROM tasks t
+            JOIN queue_receipts q ON q.task_id=t.task_id
+            JOIN outbox o ON o.task_id=t.task_id AND o.delivery_generation=q.delivery_generation
+            WHERE t.status='queued' ORDER BY t.created_at_ms,t.task_id LIMIT 1`)
+          : this.sql.exec(`SELECT t.* FROM tasks t
+            JOIN queue_receipts q ON q.task_id=t.task_id
+            JOIN outbox o ON o.task_id=t.task_id AND o.delivery_generation=q.delivery_generation
+            WHERE t.status='queued' AND t.task_id=? ORDER BY t.created_at_ms,t.task_id LIMIT 1`, requestedTask)
+        ).toArray()[0];
+        if (!row) return { empty: true };
+        if (row.attempts >= MAX_ATTEMPTS) {
+          this.sql.exec(`UPDATE tasks SET status='dead',claim_id=NULL,lease_until_ms=NULL,updated_at_ms=?
+            WHERE task_id=? AND status='queued'`, now, row.task_id);
+          return { empty: true, exhausted: true };
+        }
+        const fence = row.fence + 1;
+        const claimId = crypto.randomUUID();
+        const leaseUntil = now + CLAIM_TTL_MS;
+        this.sql.exec(`UPDATE tasks SET status='running',attempts=attempts+1,fence=?,claim_id=?,
+          lease_until_ms=?,updated_at_ms=? WHERE task_id=? AND status='queued'`,
+        fence, claimId, leaseUntil, now, row.task_id);
+        return { claimed: true, task_id: row.task_id, claim_id: claimId, fence,
+          lease_until_ms: leaseUntil, payload: JSON.parse(row.payload_json) };
+      });
+      if (outcome.claimed) await this.scheduleNextAlarm();
+      return json(outcome);
     } catch {
       return json({ error: "claim_failed" }, 503);
     }

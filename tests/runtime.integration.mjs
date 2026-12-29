@@ -89,11 +89,12 @@ try {
   }
   assert.equal(queueDelivered, true, "local Queue consumer must persist delivery before task execution");
 
-  const claimed = await jsonRequest(url, "/worker/claim", {
-    method: "POST", token: workerToken, body: { task_id: taskId },
+  const claimed = await jsonRequest(url, `/worker/claim-next?task_id=${taskId}`, {
+    method: "POST", token: workerToken,
   });
   assert.equal(claimed.status, 200);
   assert.equal(claimed.body.claimed, true);
+  assert.equal(claimed.body.task_id, taskId);
   assert.deepEqual(claimed.body.payload, payload);
 
   const completed = await jsonRequest(url, "/worker/complete", {
@@ -115,7 +116,7 @@ try {
   });
   assert.equal(replay.status, 200);
   assert.equal(replay.body.completed, true);
-  console.log("PASS local Wrangler runtime: Durable Object storage, Queue delivery, claim, completion, digest and replay");
+  console.log("PASS local Wrangler runtime: Durable Object storage, Queue receipt-gated claim-next, completion, digest and replay");
 } finally {
   if (child.exitCode === null) {
     child.kill("SIGTERM");
