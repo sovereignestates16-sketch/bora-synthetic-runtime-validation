@@ -15,6 +15,11 @@ from urllib.request import Request, urlopen
 
 WORKER_NAME = "bora-synthetic-cloud-pilot"
 DEFAULT_BASE_URL = "https://bora-synthetic-cloud-pilot.sovereignestates16.workers.dev"
+USER_AGENT = (
+    "BoraSyntheticPilot/1.0 "
+    "(+https://github.com/sovereignestates16-sketch/"
+    "bora-synthetic-runtime-validation)"
+)
 WORKER_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-_]{1,62}$")
 RUN_ID_RE = re.compile(r"^[0-9]{1,20}$")
 MAX_RESPONSE_BYTES = 64 * 1024
@@ -93,7 +98,8 @@ def _active_version(account_id: str, api_token: str, expected_version: str,
 def _worker_request(base_url: str, method: str, path: str, token: str,
                     body: dict | None, expected_status: int, label: str,
                     transport: Callable | None) -> dict:
-    headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
+    headers = {"Authorization": f"Bearer {token}", "Accept": "application/json",
+               "User-Agent": USER_AGENT}
     payload = None
     if body is not None:
         headers["Content-Type"] = "application/json"
@@ -130,7 +136,8 @@ def verify_recovery(*, run_id: str, expected_worker_version: str, account_id: st
     # hard stop: do not resubmit or touch the task on a rerun.
     initial_status, initial_body = _http(
         "GET", f"{base_url}/worker/status?task_id={task_id}",
-        {"Authorization": f"Bearer {worker_token}", "Accept": "application/json"}, None, 15, transport)
+        {"Authorization": f"Bearer {worker_token}", "Accept": "application/json",
+         "User-Agent": USER_AGENT}, None, 15, transport)
     if initial_status != 404:
         raise ProbeError(f"pre-submit task check returned HTTP {initial_status}; task may already exist; stopped")
     try:
@@ -142,7 +149,7 @@ def verify_recovery(*, run_id: str, expected_worker_version: str, account_id: st
 
     seed_body = {"task_id": task_id, "payload": {"operation": "sum", "values": [2, 3]}}
     seed_headers = {"Authorization": f"Bearer {publisher_token}", "Accept": "application/json",
-                    "Content-Type": "application/json"}
+                    "Content-Type": "application/json", "User-Agent": USER_AGENT}
     seed_status, seed_response = _http("POST", base_url + "/pilot/tasks", seed_headers,
                                        _json_bytes(seed_body), 15, transport)
     if seed_status not in (200, 202):

@@ -2,12 +2,13 @@ import json
 import unittest
 
 from scripts.lease_recovery_verify import DEFAULT_BASE_URL, ProbeError, verify_recovery
+from scripts.lease_recovery_verify import USER_AGENT
 
 
 class FakeTransport:
     def __init__(self, *, expected_version="worker-version-1", initial_exists=False,
                  duplicate_seed=False, fresh_receipt=True, split_traffic=False,
-                 completion_fails=False):
+                 completion_fails=False, initial_status_code=None):
         self.calls = []
         self.task_exists = initial_exists
         self.seeded = False
@@ -17,6 +18,7 @@ class FakeTransport:
         self.duplicate_seed = duplicate_seed
         self.fresh_receipt = fresh_receipt
         self.completion_fails = completion_fails
+        self.initial_status_code = initial_status_code
         active_versions = [
             {"version_id": expected_version, "percentage": 50},
             {"version_id": "worker-version-previous", "percentage": 50},
@@ -30,6 +32,8 @@ class FakeTransport:
         if url.startswith("https://api.cloudflare.com/client/v4/"):
             return 200, json.dumps(self.api_version).encode()
         if "/worker/status?task_id=" in url:
+            if self.initial_status_code is not None and not self.seeded:
+                return self.initial_status_code, b'{"error":"edge_denied"}'
             if not self.task_exists:
                 return 404, b'{"error":"task_not_found"}'
             if not self.seeded:
@@ -121,6 +125,31 @@ class LeaseRecoveryVerifyTests(unittest.TestCase):
         })
         self.assertGreaterEqual(now[0], 62000)
         self.assertGreaterEqual(len(sleeps), 2)
+        worker_calls = [call for call in transport.calls if call[1].startswith(DEFAULT_BASE_URL)]
+        self.assertTrue(worker_calls)
+        for _, _, headers, _, _ in worker_calls:
+            self.assertEqual(headers["User-Agent"], USER_AGENT)
+        initial_status_call = next(call for call in worker_calls if "/worker/status?task_id=" in call[1])
+        self.assertEqual(initial_status_call[2]["Authorization"], "Bearer synthetic-worker-token")
+        self.assertEqual(initial_status_call[2]["Accept"], "application/json")
+        seed_call = next(call for call in worker_calls if call[1].endswith("/pilot/tasks"))
+        self.assertEqual(seed_call[2]["Authorization"], "Bearer synthetic-publisher-token")
+        self.assertEqual(seed_call[2]["Content-Type"], "application/json")
+        self.assertEqual(seed_call[2]["User-Agent"], USER_AGENT)
+
+    def test_pre_submit_403_stops_without_task_mutation(self):
+        transport = FakeTransport(initial_status_code=403)
+        args, _, _ = self.inputs(transport)
+        args["run_id"] = "2026122901"
+        with self.assertRaisesRegex(ProbeError, "pre-submit task check returned HTTP 403"):
+            verify_recovery(**args)
+        initial_status_call = next(call for call in transport.calls if "/worker/status?task_id=" in call[1])
+        self.assertEqual(initial_status_call[2]["User-Agent"], USER_AGENT)
+        self.assertEqual(initial_status_call[2]["Authorization"], "Bearer synthetic-worker-token")
+        self.assertFalse(any(method == "POST" and url.endswith("/pilot/tasks")
+                             for method, url, *_ in transport.calls))
+        self.assertFalse(any(method == "POST" and url.startswith(DEFAULT_BASE_URL)
+                             for method, url, *_ in transport.calls))
 
     def test_worker_version_mismatch_stops_before_task_submission(self):
         transport = FakeTransport(expected_version="different-worker-version")
