@@ -59,10 +59,11 @@ class LeaseRecoveryWorkflowSafetyTests(unittest.TestCase):
         self.assertIn("python-version: 3.12.10", self.text)
         self.assertIn("runs-on: ubuntu-24.04", self.text)
 
-    def test_single_fixed_task_identity_and_duplicate_execution_controls(self):
+    def test_unique_workflow_task_identity_and_duplicate_execution_controls(self):
         self.assertIn("github.run_attempt == 1", self.text)
         self.assertIn("cancel-in-progress: false", self.text)
-        self.assertIn("--run-id 2026122901", self.text)
+        self.assertIn("GITHUB_RUN_ID: ${{ github.run_id }}", self.text)
+        self.assertNotIn("2026122901", self.text)
         self.assertIn("group: bora-lease-recovery-single-task-${{ github.repository }}", self.text)
 
     def test_only_named_existing_secrets_and_required_version_input_are_referenced(self):
@@ -81,7 +82,7 @@ class LeaseRecoveryWorkflowSafetyTests(unittest.TestCase):
 
     def test_wrapper_runs_only_the_reviewed_probe(self):
         run_commands = re.findall(r"(?m)^\s+run:\s*(.+)$", self.text)
-        self.assertEqual(run_commands, ["python scripts/lease_recovery_verify.py --live --run-id 2026122901"])
+        self.assertEqual(run_commands, ["python scripts/lease_recovery_verify.py --live"])
         self.assertNotIn("npm install", self.text)
         self.assertNotIn("git push", self.text)
 

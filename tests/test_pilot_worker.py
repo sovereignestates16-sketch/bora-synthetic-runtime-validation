@@ -141,7 +141,7 @@ class PilotWorkerTests(unittest.TestCase):
                 return 200, {"completed": True, "result_sha256": digest}
             self.fail(f"unexpected path {path}")
 
-        env = {"PILOT_BASE_URL": "https://bora-synthetic-cloud-pilot.exampleacct.workers.dev", "PILOT_PUBLISHER_TOKEN": "publisher-test-secret",
+        env = {"PILOT_BASE_URL": "https://bora-synthetic-cloud-pilot.sovereignestates16.workers.dev", "PILOT_PUBLISHER_TOKEN": "publisher-test-secret",
                "PILOT_WORKER_TOKEN": "worker-test-secret", "GITHUB_RUN_ID": "123"}
         output = io.StringIO()
         with patch.dict(os.environ, env, clear=True), patch.object(pilot_worker, "request_json", side_effect=fake_request), contextlib.redirect_stdout(output):
@@ -159,8 +159,9 @@ class PilotWorkerTests(unittest.TestCase):
     def test_rejects_other_or_ambiguous_workers_dev_origins_before_any_request(self):
         for origin in ("https://example.com", "https://attacker.workers.dev",
                        "https://bora-synthetic-cloud-pilot.extra.attacker.workers.dev",
-                       "https://bora-synthetic-cloud-pilot.exampleacct.workers.dev:8443",
-                       "https://bora-synthetic-cloud-pilot.exampleacct.workers.dev/other"):
+                       "https://bora-synthetic-cloud-pilot.attacker.workers.dev",
+                       "https://bora-synthetic-cloud-pilot.sovereignestates16.workers.dev:8443",
+                       "https://bora-synthetic-cloud-pilot.sovereignestates16.workers.dev/other"):
             env = {"PILOT_BASE_URL": origin, "PILOT_PUBLISHER_TOKEN": "p",
                    "PILOT_WORKER_TOKEN": "w", "GITHUB_RUN_ID": "123"}
             with self.subTest(origin=origin):

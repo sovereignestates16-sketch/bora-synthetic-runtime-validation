@@ -96,10 +96,7 @@ def main():
     if (parsed.scheme != "https" or not parsed.hostname or parsed.port is not None or
             parsed.username is not None or parsed.password is not None or
             parsed.path or parsed.query or parsed.fragment or
-            not re.fullmatch(
-                r"bora-synthetic-cloud-pilot\.(?:[a-z0-9]|[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9]))\.workers\.dev",
-                parsed.hostname,
-            )):
+            parsed.hostname != "bora-synthetic-cloud-pilot.sovereignestates16.workers.dev"):
         raise SystemExit("PILOT_BASE_URL must be this pilot Worker HTTPS origin only")
     if not publisher_token or not worker_token or not run_id.isdigit():
         raise SystemExit("pilot secrets and run ID are required")

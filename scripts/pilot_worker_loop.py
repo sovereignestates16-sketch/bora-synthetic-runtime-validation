@@ -15,7 +15,7 @@ except ImportError:  # direct script invocation by Actions
 
 DEFAULT_MAX_SECONDS = 240
 DEFAULT_MAX_TASKS = 10
-DEFAULT_IDLE_SECONDS = 2
+APPROVED_ORIGIN = "https://bora-synthetic-cloud-pilot.sovereignestates16.workers.dev"
 
 
 def _positive_int(value, name, maximum):
@@ -31,28 +31,21 @@ def _positive_int(value, name, maximum):
 def _origin(raw):
     base = (raw or "").rstrip("/")
     parsed = urlparse(base)
-    if (parsed.scheme != "https" or not parsed.hostname or parsed.port is not None or
+    if (base != APPROVED_ORIGIN or parsed.scheme != "https" or not parsed.hostname or parsed.port is not None or
             parsed.username is not None or parsed.password is not None or
-            parsed.path or parsed.query or parsed.fragment or
-            not re.fullmatch(
-                r"bora-synthetic-cloud-pilot\.(?:[a-z0-9]|[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9]))\.workers\.dev",
-                parsed.hostname,
-            )):
+            parsed.path or parsed.query or parsed.fragment):
         raise SystemExit("PILOT_BASE_URL must be this pilot Worker HTTPS origin only")
     return base
 
 
 def run_worker(base, token, *, max_seconds=DEFAULT_MAX_SECONDS, max_tasks=DEFAULT_MAX_TASKS,
-               idle_seconds=DEFAULT_IDLE_SECONDS, request=request_json, sleep=time.sleep,
-               monotonic=time.monotonic):
+               request=request_json, monotonic=time.monotonic):
     if not token:
         raise SystemExit("worker token is required")
     if not 1 <= max_seconds <= 240:
         raise SystemExit("max_seconds must be between 1 and 240")
     if not 1 <= max_tasks <= 10:
         raise SystemExit("max_tasks must be between 1 and 10")
-    if not 1 <= idle_seconds <= 10:
-        raise SystemExit("idle_seconds must be between 1 and 10")
 
     deadline = monotonic() + max_seconds
     completed_count = 0
@@ -61,8 +54,7 @@ def run_worker(base, token, *, max_seconds=DEFAULT_MAX_SECONDS, max_tasks=DEFAUL
         if status != 200 or not isinstance(claim, dict):
             raise SystemExit("claim-next failed")
         if claim.get("empty") is True:
-            sleep(min(idle_seconds, max(0, deadline - monotonic())))
-            continue
+            return completed_count
         task_id = claim.get("task_id")
         payload = claim.get("payload")
         claim_id = claim.get("claim_id")
